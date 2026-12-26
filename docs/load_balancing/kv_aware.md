@@ -196,6 +196,9 @@ execution, D may recompute the entire prompt. Once Router dispatches to D,
 it returns D's result without retrying through P.
 
 Use automatic D event discovery on gRPC from vLLM 0.30.0 and HTTP from 0.31.0.
+For HTTP hybrid attention, include D in [`layout.json`](#layout-template)
+and let Router discover D's live and replay endpoints.
+
 On **HTTP vLLM 0.30.0**, D has no `/kv_event_sources` endpoint. For single-group
 full attention, add these Router flags using D's URL, reachable event ports,
 current topic, served model ID and block size.
@@ -209,8 +212,8 @@ current topic, served model ID and block size.
 
 Use a fresh topic for each D start and restart Router with the updated topic.
 HTTP 0.30.0 cannot report a change of publisher. A live address alone does
-not enable bypass. Static gRPC sources, static hybrid layouts, EPD and IGW
-are unsupported for bypass.
+not enable bypass. Bypass does not support manual gRPC layouts, static gRPC
+event sources, static hybrid event sources, EPD or IGW.
 
 Bypass probes send `--api-key` only to configured worker URLs. For `grpc://`
 workers, also set [`--allow-plaintext-grpc-worker-auth`](../backend/grpc.md#worker-authentication).
@@ -321,11 +324,12 @@ failure of the initial event-source probe leaves the worker on load-only
 scoring. The router retries on the next refresh, then at intervals of at
 least 30 seconds. HTTP 404 and 405 stop this initial discovery retry.
 
-With automatic layout and publisher discovery, a single nonzero publisher
-can supply KV credit to local slot 0 when the sole engine in `/metrics`
-agrees. Other slots then receive no KV credit. Forwarding, load and session
-affinity use local ranks. Multiple publishers, manual layouts
-(`--kv-hybrid-layout`) and static event sources are excluded from remapping.
+When a worker reports one nonzero publisher rank and `/metrics` confirms
+the same single engine, Router credits its KV hits to local slot 0.
+For example, if the publisher is rank 3, use the base URL as the key in
+[`layout.json`](#layout-template) and set `"rank": 3`. Leave event endpoints
+unset so Router discovers them. Forwarding, load and session affinity use
+local ranks. Static event endpoints and multiple publishers disable remapping.
 
 External rank and hash checks use `/metrics`. A hash change reported only
 by `/server_info` does not revoke the mapping. A missing scrape preserves

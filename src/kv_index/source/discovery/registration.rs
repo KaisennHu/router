@@ -49,8 +49,8 @@ impl KvIndexSupervisor {
         let report = discovery.native_startup.as_ref();
         let assumed_plain_full = discovery.assumed_plain_full;
         let grpc = crate::backend::is_grpc_url(worker_url);
-        let full_attention_http =
-            !grpc && self.full_attention_http && self.resolved_static_source(worker_url).is_none();
+        let configured = self.resolved_static_source(worker_url);
+        let full_attention_http = !grpc && self.full_attention_http && configured.is_none();
         let server_info = discovery.server_info.unwrap_or_else(|e| {
             warn!(
                 "kv_index {}: {} — falling back to URL as instance/model id",
@@ -355,8 +355,17 @@ impl KvIndexSupervisor {
                 && sources.len() == 1
                 && !grpc
                 && (self.full_attention_http || self.http_pd)
-                && !self.static_pd_sources.contains_key(worker_url)
-                && self.resolved_static_source(worker_url).is_none()
+                && self
+                    .static_pd_sources
+                    .get(worker_url)
+                    .is_none_or(|source| source.endpoints.is_empty())
+                // A layout keyed by the base URL still discovers publishers.
+                // Preserve explicit per-rank bindings and static endpoints.
+                && configured.as_ref().is_none_or(|source| {
+                    super::layout_only(source)
+                        && self.static_sources.contains_key(worker_url)
+                        && super::split_worker_rank(worker_url).1.is_none()
+                })
         });
         lifecycle.external_rank_verified = discovery
             .engine_cache_configs

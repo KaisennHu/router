@@ -438,8 +438,11 @@ pub(super) async fn static_hybrid_sources_match(
     .await
     {
         Ok(Ok(sources)) => sources,
-        Ok(Err(unavailable)) => return StaticHybridMatch::Unavailable(unavailable.probe),
-        Err(_) => return StaticHybridMatch::Unavailable(SourcesProbe::Failed),
+        // Only a static endpoint can remain authoritative after a 404.
+        Ok(Err(unavailable)) if !super::layout_only(discovery) => {
+            return StaticHybridMatch::Unavailable(unavailable.probe);
+        }
+        _ => return StaticHybridMatch::Unavailable(SourcesProbe::Failed),
     };
     let Some(host) = worker_host(http_url) else {
         return StaticHybridMatch::Differs;
