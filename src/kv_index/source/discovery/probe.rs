@@ -401,6 +401,14 @@ pub struct GrpcKvEventSourcesResponse {
     pub cache_metadata: Option<super::grpc_metadata::KvCacheMetadata>,
 }
 
+impl GrpcKvEventSourcesResponse {
+    fn needs_identity(&self) -> bool {
+        self.cache_metadata
+            .as_ref()
+            .is_some_and(|m| !m.ranks.is_empty())
+    }
+}
+
 pub async fn get_grpc_kv_event_sources(
     worker_url: &str,
     timeout: Duration,
@@ -509,6 +517,17 @@ pub(super) fn grpc_sources(
         Ok(response) => response,
         Err(status) => return (Err(grpc_sources_unavailable(worker_url, status)), Ok(None)),
     };
+    // Losing one of the identity RPCs is a failed probe. An explicit empty
+    // report is authoritative even when the other RPCs are unavailable.
+    if response.needs_identity() && (model.is_none() || server.is_none()) {
+        return (
+            Err(SourcesUnavailable {
+                probe: SourcesProbe::Failed,
+                detail: "gRPC model or server identity probe failed".into(),
+            }),
+            Ok(None),
+        );
+    }
     let endpoint_count = response
         .sources
         .iter()
@@ -542,7 +561,10 @@ pub(super) async fn fetch_native_sources(
 ) -> NativeSources {
     if crate::backend::is_grpc_url(worker_url) {
         let response = get_grpc_kv_event_sources_with_auth(worker_url, api_key, timeout).await;
-        if response.as_ref().is_ok_and(|r| r.cache_metadata.is_some()) {
+        if response
+            .as_ref()
+            .is_ok_and(GrpcKvEventSourcesResponse::needs_identity)
+        {
             // Refresh the identity too. A restarted worker can reuse the same topic.
             let (model, server) = tokio::join!(
                 get_grpc_model_info_with_auth(worker_url, api_key, timeout),

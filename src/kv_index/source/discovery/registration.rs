@@ -49,8 +49,7 @@ impl KvIndexSupervisor {
         let report = discovery.native_startup.as_ref();
         let assumed_plain_full = discovery.assumed_plain_full;
         let grpc = crate::backend::is_grpc_url(worker_url);
-        let full_attention_http =
-            !grpc && self.full_attention_http && self.resolved_static_source(worker_url).is_none();
+        let native = self.full_attention_http && self.resolved_static_source(worker_url).is_none();
         let server_info = discovery.server_info.unwrap_or_else(|e| {
             warn!(
                 "kv_index {}: {} — falling back to URL as instance/model id",
@@ -94,7 +93,7 @@ impl KvIndexSupervisor {
                         // fail revalidation transiently during replacement.
                         if !state.retry_sources
                             && state.info.is_none()
-                            && (full_attention_http || state.descriptor.is_some())
+                            && (native || state.descriptor.is_some())
                         {
                             state.retry_sources = true;
                             state.checked = None;
@@ -281,7 +280,7 @@ impl KvIndexSupervisor {
 
         // Full-attention HTTP bindings require plain origins. Generic discovery retains
         // its backend-specific URI scope, including HTTP base paths.
-        let worker_origin = if full_attention_http && !load_only {
+        let worker_origin = if !grpc && native && !load_only {
             Some(crate::kv_index::source::endpoints::canonical_worker(
                 worker_url,
             )?)

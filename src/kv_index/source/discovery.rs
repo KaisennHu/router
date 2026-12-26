@@ -1094,6 +1094,12 @@ async fn discover_worker(
                 .await
                 .is_ok_and(|s| Some(&s.instance_id) == expected)
             {
+                // A failed or crossed probe cannot establish the worker's
+                // current identity. Retry the complete registration.
+                discovery.sources = Err(SourcesUnavailable {
+                    probe: SourcesProbe::Failed,
+                    detail: "gRPC instance changed or could not be confirmed".into(),
+                });
                 discovery.native_startup = None;
                 discovery.hybrid = None;
             }

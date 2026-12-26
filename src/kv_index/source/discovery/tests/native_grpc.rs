@@ -203,3 +203,149 @@ fn native_store_identity_uses_the_master_and_fails_independently() {
     let local = discover(vec![rank], "boot").hybrid.unwrap();
     assert_eq!(local, layout.local_layout());
 }
+
+#[tokio::test]
+async fn native_grpc_retries_identity_probes_but_revokes_confirmed_changes() {
+    use super::reconcile::native_sources_match;
+    use axum::{
+        extract::Request,
+        routing::{post, MethodRouter},
+    };
+    use tonic_prost::ProstCodec;
+
+    // All three Control requests are empty protobuf messages.
+    fn rpc<T: Message + Clone + 'static>(
+        reply: impl Fn() -> Option<T> + Clone + Send + Sync + 'static,
+    ) -> MethodRouter {
+        post(move |req: Request| {
+            let value = reply();
+            async move {
+                let service = tower::service_fn(move |_| {
+                    let result = value
+                        .clone()
+                        .map(tonic::Response::new)
+                        .ok_or_else(|| tonic::Status::unavailable("probe failed"));
+                    std::future::ready(result)
+                });
+                let codec = ProstCodec::<T, pb::GetKvEventSourcesRequest>::default();
+                tonic::server::Grpc::new(codec).unary(service, req).await
+            }
+        })
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        Model,
+        Server,
+        Confirm,
+        Restart,
+        Replaced,
+        Empty,
+    }
+    let state = Arc::new(Mutex::new((Fault::None, 0)));
+    let mut sources = Vec::new();
+    let mut ranks = Vec::new();
+    let mut bound = HashMap::new();
+    let sockets = [layout_endpoints(), layout_endpoints()];
+    for (i, (endpoint, replay, _, _)) in sockets.iter().enumerate() {
+        let id = i as u32;
+        let topic = format!("kv/{id}");
+        let source = BoundSource {
+            endpoint: endpoint.clone(),
+            replay_endpoint: Some(replay.clone()),
+            topic: topic.clone(),
+        };
+        bound.insert(id, source);
+        sources.push(pb::KvEventSource {
+            transport: "zmq".into(),
+            endpoint: endpoint.clone(),
+            replay_endpoint: replay.clone(),
+            topic: topic.clone(),
+            data_parallel_rank: Some(id),
+            ..Default::default()
+        });
+        ranks.push(KvCacheRank {
+            rank: id,
+            publisher_topic: topic,
+            ..rank()
+        });
+    }
+    let control = state.clone();
+    let server = rpc(move || {
+        let (fault, count) = &mut *control.lock();
+        *count += 1;
+        let boot = match (*fault, *count) {
+            (Fault::Server, _) | (Fault::Confirm, 2) => return None,
+            (Fault::Replaced, _) | (Fault::Restart, 2) => "boot-2",
+            _ => "boot-1",
+        };
+        Some(pb::ServerInfo {
+            instance_id: boot.into(),
+            kv_block_size: 16,
+            ..Default::default()
+        })
+    });
+    let control = state.clone();
+    let model = rpc(move || {
+        (control.lock().0 != Fault::Model).then(|| pb::ModelInfo {
+            model_id: "model".into(),
+            served_model_name: "alias".into(),
+            ..Default::default()
+        })
+    });
+    let control = state.clone();
+    let events = rpc(move || {
+        let ranks = if control.lock().0 == Fault::Empty {
+            vec![]
+        } else {
+            ranks.clone()
+        };
+        Some(GrpcKvEventSourcesResponse {
+            sources: sources.clone(),
+            cache_metadata: Some(KvCacheMetadata { ranks }),
+            ..Default::default()
+        })
+    });
+    let app = axum::Router::new()
+        .route("/vllm.Control/GetServerInfo", server)
+        .route("/vllm.Control/GetModelInfo", model)
+        .route("/vllm.Control/GetKvEventSources", events);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("grpc://{}", listener.local_addr().unwrap());
+    let _server = AbortTestServer(tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_routes(app.into())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    }));
+    let client = reqwest::Client::new();
+    for failure in [Fault::Model, Fault::Server, Fault::Confirm, Fault::Restart] {
+        let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(client.clone());
+        *state.lock() = (failure, 0);
+        let first = supervisor.on_worker_added(&url).await.unwrap();
+        assert!(first.cache_key.is_none());
+        *state.lock() = (Fault::None, 0);
+        supervisor.refresh_discovered_workers().await;
+        assert!(supervisor
+            .workers_have_cache_bindings([(url.as_str(), 0), (url.as_str(), 1)].into_iter()));
+        supervisor.on_worker_removed(&url);
+    }
+    let expected = discover_worker(&client, &url, false, None, false)
+        .await
+        .hybrid
+        .unwrap();
+    let failed = StaticHybridMatch::Unavailable(SourcesProbe::Failed);
+    for (fault, outcome) in [
+        (Fault::None, StaticHybridMatch::Matches),
+        (Fault::Server, failed),
+        (Fault::Model, failed),
+        (Fault::Replaced, StaticHybridMatch::Differs),
+        (Fault::Empty, StaticHybridMatch::Differs),
+    ] {
+        *state.lock() = (fault, 0);
+        let (actual, _) = native_sources_match(&client, &url, None, Some(&expected), &bound).await;
+        assert_eq!(actual, outcome);
+    }
+}
