@@ -368,11 +368,6 @@ pub(super) async fn native_sources_match(
         return (StaticHybridMatch::Unavailable(SourcesProbe::Failed), None);
     };
     let Ok(layout) = layout else {
-        // The worker explicitly revoked its old contract, even if the same
-        // endpoints are still listed. Do not wait for the freshness deadline.
-        if sources.typed_layout {
-            return (StaticHybridMatch::Differs, None);
-        }
         // A failed layout probe cannot renew trust, but a successful source
         // report can still disprove the unique publisher needed for history.
         let outcome = if sources.rank_count > bound.len() {

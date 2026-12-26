@@ -1,7 +1,6 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
 mod mooncake;
-mod native_grpc;
 
 impl LayoutWorkerProvider {
     fn is_trusted(&self) -> bool {

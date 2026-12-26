@@ -35,9 +35,9 @@ KV_EVENTS='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:
 
 | Worker | Router setup |
 | --- | --- |
-| Compatible layout from gRPC (nonempty `cache_metadata.ranks` in `GetKvEventSources`) or HTTP (`/kv_routing_capabilities`) | No file needed. Router reads the layout from the worker. |
-| Event sources only, single-group full attention with the default hash seed, no sliding window and no speculation | No file needed. Router infers the layout. |
-| All other cases, including an explicitly empty gRPC rank list | Add [`--kv-hybrid-layout layout.json`](#manual-configuration) to the Router command. |
+| Single-group full attention with discoverable KV events, the default hash seed, no sliding window and no speculative decoding | No file needed. Router infers the layout. |
+| Worker already reports a compatible layout | No file needed. Router reads the layout from the worker. |
+| Other workers, including stock vLLM with hybrid attention or speculative decoding | Add [`--kv-hybrid-layout layout.json`](#manual-configuration) to the Router command. |
 
 For [Mooncake Store](#mooncake-store-events), also configure the Master event stream.
 
@@ -139,9 +139,8 @@ vllm-router --vllm-pd-disaggregation \
 #### gRPC P/D
 
 Run one of the following commands on each stage with its own ports and transfer settings.
-Use the [gRPC tokenizer setup](#grpc-workers). The NIXL example uses a
-[manual Prefill layout](#manual-configuration). Keep this file even for full attention
-if the worker reports an empty rank list.
+Use the [gRPC tokenizer setup](#grpc-workers). The NIXL example includes a
+[manual Prefill layout](#manual-configuration) to specify the worker's prefill backoff.
 
 ```bash
 vllm-rs serve "$MODEL" --host 127.0.0.1 --port "$HTTP_PORT" --grpc-port "$GRPC_PORT" \
@@ -220,12 +219,11 @@ Use static URLs if probes require authentication.
 ## Mooncake Store events
 
 1. **Master** — [Enable KV events with raw keys](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md#kv-cache-event-publisher) on port `5577` (Mooncake Master v0.3.14). Set `--kv_events_backend_id` to the connector's `master_server_address`, for example `mooncake-master:50051`.
-2. **Worker** — Set `MOONCAKE_CONFIG_PATH` and `MC_MS_AUTO_DISC=0`. For automatic Store discovery on supported gRPC workers, set `"advertise_store_lookup_layout": true` in `MooncakeStoreConnector`'s `kv_connector_extra_config`. This shares the Master address, tenant ID and key prefixes with gRPC clients.
-3. **Router** — Add `--mooncake-store-events tcp://mooncake-master:5577` to your `kv_aware` command.
+2. **Worker** — Set `MOONCAKE_CONFIG_PATH` and `MC_MS_AUTO_DISC=0` for each worker using `MooncakeStoreConnector`.
+3. **Router** — Add `--mooncake-store-events tcp://mooncake-master:5577` and `--kv-hybrid-layout layout.json` to your `kv_aware` command.
 
-If the worker does not report its Store layout, add `mooncake_pools` next to
-`ranks` in the worker's [manual layout](#layout-template). This example uses a
-16-token chunk with one Store object per chunk.
+Add `mooncake_pools` alongside `ranks` in each worker's [layout entry](#layout-template).
+This example uses a 16-token chunk with one Store object per chunk.
 
 ```json
 {

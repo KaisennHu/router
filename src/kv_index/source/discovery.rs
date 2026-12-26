@@ -19,7 +19,6 @@ use crate::kv_index::EventSubscriberHandle;
 use crate::kv_index::{CacheCapabilities, GroupCapability, RankCapability};
 use crate::kv_index::{IngestionSignal, SourceId};
 
-pub mod grpc_metadata;
 mod lifecycle;
 mod mooncake;
 pub(super) use mooncake::StoreIndexPin;
@@ -1005,19 +1004,19 @@ async fn discover_worker(
         // probe at CONTROL_TIMEOUT and retries on the next refresh if that budget expires.
         let timeout = Duration::from_secs(10);
         let get_server_info = || get_grpc_server_info_with_auth(worker_url, api_key, timeout);
-        // Bind the source and model reports to the current worker boot.
-        let server = get_server_info().await;
-        let (response, model) = tokio::join!(
-            probe::get_grpc_kv_event_sources_with_auth(worker_url, api_key, timeout),
+        let metadata = async {
+            let server = get_server_info();
+            let sources = fetch_native_sources(client, worker_url, api_key, timeout);
+            if verify_grpc_instance {
+                (server.await, sources.await)
+            } else {
+                tokio::join!(server, sources)
+            }
+        };
+        let ((server, (sources, layout)), model) = tokio::join!(
+            metadata,
             get_grpc_model_info_with_auth(worker_url, api_key, timeout),
         );
-        let (sources, layout) = probe::grpc_sources(
-            worker_url,
-            response,
-            model.as_ref().ok(),
-            server.as_ref().ok(),
-        );
-        let typed = sources.as_ref().is_ok_and(|s| s.typed_layout);
         let extra_publishers = sources
             .as_ref()
             .is_ok_and(probe::SourceReport::has_extra_publishers);
@@ -1081,27 +1080,14 @@ async fn discover_worker(
         discovery.base_models = Some(base_models);
         discovery.extra_publishers = extra_publishers;
         discovery.native_startup = report;
-        if discovery.hybrid.is_some()
-            && (typed || (verify_grpc_instance && discovery.native_startup.is_some()))
-        {
-            // Bracket the layout RPC for every typed rank, including multi-DP.
-            let expected = discovery
-                .server_info
-                .as_ref()
-                .ok()
-                .and_then(|s| s.instance_id.as_ref());
-            if !get_server_info()
-                .await
-                .is_ok_and(|s| Some(&s.instance_id) == expected)
-            {
-                // A failed or crossed probe cannot establish the worker's
-                // current identity. Retry the complete registration.
-                discovery.sources = Err(SourcesUnavailable {
-                    probe: SourcesProbe::Failed,
-                    detail: "gRPC instance changed or could not be confirmed".into(),
-                });
-                discovery.native_startup = None;
-                discovery.hybrid = None;
+        if verify_grpc_instance && discovery.hybrid.is_some() {
+            // Bracket the layout RPC with instance IDs across a same-address restart.
+            if let Some(report) = &discovery.native_startup {
+                let instance = get_server_info().await;
+                if !instance.is_ok_and(|server| server.instance_id == report.instance_id) {
+                    discovery.native_startup = None;
+                    discovery.hybrid = None;
+                }
             }
         }
         return discovery;
@@ -1462,7 +1448,6 @@ pub(in crate::kv_index) fn plain_full_rank(
         partial_hash_hits: false,
         hash_lookahead_tokens: 0,
         speculative_tokens: 0,
-        reports_scheduled_drafts: false,
         tail_drop_groups: None,
         dense_lookup_groups: None,
         prefill_truncates_prompt: None,

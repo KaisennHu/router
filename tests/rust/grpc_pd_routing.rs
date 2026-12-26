@@ -1259,7 +1259,6 @@ async fn grpc_pd_bypass_sends_ordinary_decode_requests_without_retrying_errors()
             ..Default::default()
         }],
         kv_routing_capabilities: None,
-        cache_metadata: None,
     };
     let mut decode_state = MockVllmRs {
         served_model_name: "test-model".into(),
