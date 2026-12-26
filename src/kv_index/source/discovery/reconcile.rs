@@ -202,7 +202,19 @@ impl KvIndexSupervisor {
                 .filter(|(base, lifecycle)| {
                     let needs_probe = {
                         let state = lifecycle.state.lock();
-                        state.retry_sources || state.hash_fence.is_active()
+                        // A manual layout can bind one rank while the URL
+                        // publishes several. Recheck ownership when the extra
+                        // publishers disappear without changing that binding.
+                        state.retry_sources
+                            || state.hash_fence.is_active()
+                            || (self.full_attention_http
+                                && state.info.as_ref().is_some_and(
+                                    |info| matches!(info.ranks.as_slice(), [rank] if *rank != 0),
+                                )
+                                && self
+                                    .static_sources
+                                    .get(base.as_str())
+                                    .is_some_and(|source| source.endpoints.is_empty()))
                     };
                     if lifecycle.external_rank.is_some() || needs_probe {
                         return lifecycle.refresh_due();

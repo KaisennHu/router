@@ -364,8 +364,11 @@ impl KvIndexSupervisor {
                 // Preserve explicit per-rank bindings and static endpoints.
                 && configured.as_ref().is_none_or(|source| {
                     super::layout_only(source)
-                        && self.static_sources.contains_key(worker_url)
                         && super::split_worker_rank(worker_url).1.is_none()
+                        && !self.static_sources.keys().any(|key| {
+                            let (base, pinned) = super::split_worker_rank(key);
+                            base == worker_url && pinned.is_some()
+                        })
                 })
         });
         lifecycle.external_rank_verified = discovery

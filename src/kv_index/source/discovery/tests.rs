@@ -3665,27 +3665,31 @@ fn adapter_names_are_not_served_base_models() {
 #[tokio::test]
 async fn declared_layout_maps_only_a_verified_external_publisher_to_local_zero() {
     let worker = HashAdmissionWorker::start(
-        1,
+        2,
         "vllm:cache_config_info{engine=\"3\",prefix_caching_hash_algo=\"sha256_cbor\"} 1\n",
     )
     .await;
     let source = worker.sources.lock()["0"].clone();
+    let extra = worker.sources.lock()["1"].clone();
     *worker.sources.lock() = serde_json::json!({"3": source});
     let mut config = layout_only_sources("", 16, "mock-model");
     let rank = &mut config.hybrid.as_mut().unwrap().ranks[0];
     rank.rank = 3;
     rank.publisher_topic = None;
-    let (pinned, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
-    let pinned = pinned.with_static_sources(HashMap::from([(
-        format!("{}@3", worker.url),
-        config.clone(),
-    )]));
-    let info = pinned.on_worker_added(&worker.url).await.unwrap();
-    assert_eq!(info.ranks, [3]);
-    let provider = pinned.match_provider_for_worker(&worker.url).unwrap();
-    assert_eq!(provider.index_rank(0), Some(0));
-    assert_eq!(provider.index_rank(3), Some(3));
-    pinned.shutdown();
+    for include_base in [false, true] {
+        let (pinned, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+        let mut configs = HashMap::from([(format!("{}@3", worker.url), config.clone())]);
+        if include_base {
+            configs.insert(worker.url.clone(), config.clone());
+        }
+        let pinned = pinned.with_static_sources(configs);
+        let info = pinned.on_worker_added(&worker.url).await.unwrap();
+        assert_eq!(info.ranks, [3]);
+        let provider = pinned.match_provider_for_worker(&worker.url).unwrap();
+        assert_eq!(provider.index_rank(0), Some(0));
+        assert_eq!(provider.index_rank(3), Some(3));
+        pinned.shutdown();
+    }
 
     let supervisor = worker
         .supervisor
@@ -3708,6 +3712,18 @@ async fn declared_layout_maps_only_a_verified_external_publisher_to_local_zero()
     );
     assert!(supervisor.local_prefill_revision(&worker.url, 0).is_none());
 
+    worker.sources.lock()["0"] = extra;
+    supervisor.refresh_discovered_workers().await;
+    let provider = supervisor.match_provider_for_worker(&worker.url).unwrap();
+    assert_eq!(provider.index_rank(0), Some(0));
+
+    // Rank 3 stayed bound throughout. Recheck the set of published ranks.
+    worker.sources.lock().as_object_mut().unwrap().remove("0");
+    supervisor
+        .lifecycle_for_worker(&worker.url)
+        .state
+        .lock()
+        .checked = None;
     supervisor.refresh_discovered_workers().await;
     let provider = supervisor.match_provider_for_worker(&worker.url).unwrap();
     assert_eq!(provider.index_rank(0), Some(3));
