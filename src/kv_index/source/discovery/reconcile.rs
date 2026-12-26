@@ -208,6 +208,7 @@ impl KvIndexSupervisor {
                         state.retry_sources
                             || state.hash_fence.is_active()
                             || (self.full_attention_http
+                                && !crate::backend::is_grpc_url(base)
                                 && state.info.as_ref().is_some_and(
                                     |info| matches!(info.ranks.as_slice(), [rank] if *rank != 0),
                                 )
