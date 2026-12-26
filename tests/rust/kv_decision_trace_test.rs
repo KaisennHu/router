@@ -1419,6 +1419,7 @@ async fn grpc_bypass_dispatch_belongs_to_decode() {
             ..Default::default()
         }],
         kv_routing_capabilities: Some(serde_json::to_vec(&layout).unwrap()),
+        cache_metadata: None,
     };
     let p = MockVllmRsServer::spawn().await;
     let d = MockVllmRsServer::spawn_with_kv_event_sources(16, "trace-model", sources).await;

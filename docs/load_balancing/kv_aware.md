@@ -65,9 +65,10 @@ KV_EVENTS='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:
 
 ### Automatic layout discovery for hybrid attention
 
-Use native gRPC workers that report their layout. Existing HTTP workers that
-serve `/kv_routing_capabilities` also work. If your worker reports only event
-sources, pass [`--kv-hybrid-layout layout.json`](#manual-configuration) to Router.
+Use native gRPC workers with [KV cache metadata](https://github.com/vllm-project/vllm/pull/78050).
+Existing HTTP workers that serve `/kv_routing_capabilities` also work.
+If your worker cannot report a compatible layout, pass
+[`--kv-hybrid-layout layout.json`](#manual-configuration) to Router.
 Stock HTTP vLLM 0.30.0 also needs [static event endpoints](#static-event-endpoints).
 
 Upgrading from the Router plugin? Configure the layout before upgrading the
@@ -260,7 +261,7 @@ single-group example uses a 16-token chunk and one Store object per chunk.
       "groups": [{
         "group_idx": 0,
         "chunk_tokens": 16,
-        "object_prefixes": ["model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0@"]
+        "object_prefixes": ["model@tp_rank:0@pcp0@dcp0@layers:0-24@group:0@"]
       }]
     }
   }]

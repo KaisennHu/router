@@ -367,6 +367,7 @@ fn mock_kv_event_sources(
             ..Default::default()
         }],
         kv_routing_capabilities,
+        cache_metadata: None,
     }
 }
 

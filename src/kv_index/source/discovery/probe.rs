@@ -16,7 +16,9 @@ use super::{
     KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, ServerInfo, SourcesProbe,
     SourcesUnavailable, StartupHashReport, WorkerDiscovery, CONTROL_TIMEOUT, NATIVE_HASH_ALGORITHM,
 };
-use crate::backend::control::{control_channel, get_grpc_server_info_with_auth};
+use crate::backend::control::{
+    control_channel, get_grpc_model_info_with_auth, get_grpc_server_info_with_auth,
+};
 use crate::backend::pb::{GetKvEventSourcesRequest, KvEventSource};
 use crate::core::worker::{worker_get, UNLABELED_WORKER_MODEL_ID};
 use crate::core::Worker;
@@ -279,6 +281,7 @@ pub(super) fn needs_admission_hashes(base: &str, worker: &WorkerDiscovery) -> bo
 pub(super) struct SourceReport {
     pub(super) entries: KvEventSourcesResponse,
     pub(super) rank_count: usize,
+    pub(super) typed_layout: bool,
 }
 
 impl SourceReport {
@@ -293,6 +296,7 @@ impl SourceReport {
         Self {
             entries: grpc_kv_event_source_entries(worker_url, sources),
             rank_count,
+            typed_layout: false,
         }
     }
 
@@ -386,13 +390,15 @@ pub(super) fn grpc_model_id(
     })
 }
 
-/// Event source response with the optional layout field absent from `vllm-proto` 0.2.
+/// Event source response with the optional layout fields absent from the pinned `vllm-proto`.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct GrpcKvEventSourcesResponse {
     #[prost(message, repeated, tag = "1")]
     pub sources: Vec<KvEventSource>,
     #[prost(bytes = "vec", optional, tag = "2")]
     pub kv_routing_capabilities: Option<Vec<u8>>,
+    #[prost(message, optional, tag = "3")]
+    pub cache_metadata: Option<super::grpc_metadata::KvCacheMetadata>,
 }
 
 pub async fn get_grpc_kv_event_sources(
@@ -402,7 +408,7 @@ pub async fn get_grpc_kv_event_sources(
     get_grpc_kv_event_sources_with_auth(worker_url, None, timeout).await
 }
 
-async fn get_grpc_kv_event_sources_with_auth(
+pub(super) async fn get_grpc_kv_event_sources_with_auth(
     worker_url: &str,
     api_key: Option<&str>,
     timeout: Duration,
@@ -483,8 +489,48 @@ pub(super) async fn fetch_source_report(
         })?;
     Ok(SourceReport {
         rank_count: entries.len(),
+        typed_layout: false,
         entries,
     })
+}
+
+type NativeSources = (
+    Result<SourceReport, SourcesUnavailable>,
+    Result<Option<CacheCapabilities>, String>,
+);
+
+pub(super) fn grpc_sources(
+    worker_url: &str,
+    response: Result<GrpcKvEventSourcesResponse, tonic::Status>,
+    model: Option<&crate::backend::pb::ModelInfo>,
+    server: Option<&crate::backend::pb::ServerInfo>,
+) -> NativeSources {
+    let response = match response {
+        Ok(response) => response,
+        Err(status) => return (Err(grpc_sources_unavailable(worker_url, status)), Ok(None)),
+    };
+    let endpoint_count = response
+        .sources
+        .iter()
+        .filter(|s| has_kv_event_endpoint(s))
+        .count();
+    let mut sources = SourceReport::from_grpc(worker_url, response.sources);
+    sources.typed_layout = response.cache_metadata.is_some();
+    if sources.entries.len() != endpoint_count {
+        return (Ok(sources), Err("invalid KV event source ranks".into()));
+    }
+    let layout = match (response.cache_metadata, response.kv_routing_capabilities) {
+        // An explicitly unavailable layout must never select the legacy fallback.
+        (Some(metadata), _) => metadata
+            .into_layout(model, server, &sources.entries)
+            .map(Some),
+        (None, Some(bytes)) => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("kv_routing_capabilities parse: {error}"))
+            .and_then(parse_native_layout)
+            .map(Some),
+        (None, None) => Ok(None),
+    };
+    (Ok(sources), layout)
 }
 
 /// Read the source list and its automatically published cache contract.
@@ -493,33 +539,23 @@ pub(super) async fn fetch_native_sources(
     worker_url: &str,
     api_key: Option<&str>,
     timeout: Duration,
-) -> (
-    Result<SourceReport, SourcesUnavailable>,
-    Result<Option<CacheCapabilities>, String>,
-) {
+) -> NativeSources {
     if crate::backend::is_grpc_url(worker_url) {
-        let response = match get_grpc_kv_event_sources_with_auth(worker_url, api_key, timeout).await
-        {
-            Ok(response) => response,
-            Err(status) => return (Err(grpc_sources_unavailable(worker_url, status)), Ok(None)),
-        };
-        let endpoint_count = response
-            .sources
-            .iter()
-            .filter(|source| has_kv_event_endpoint(source))
-            .count();
-        let sources = SourceReport::from_grpc(worker_url, response.sources);
-        if sources.entries.len() != endpoint_count {
-            return (Ok(sources), Err("invalid KV event source ranks".into()));
+        let response = get_grpc_kv_event_sources_with_auth(worker_url, api_key, timeout).await;
+        if response.as_ref().is_ok_and(|r| r.cache_metadata.is_some()) {
+            // Refresh the identity too. A restarted worker can reuse the same topic.
+            let (model, server) = tokio::join!(
+                get_grpc_model_info_with_auth(worker_url, api_key, timeout),
+                get_grpc_server_info_with_auth(worker_url, api_key, timeout),
+            );
+            return grpc_sources(
+                worker_url,
+                response,
+                model.as_ref().ok(),
+                server.as_ref().ok(),
+            );
         }
-        let layout = match response.kv_routing_capabilities.as_deref() {
-            Some(bytes) => serde_json::from_slice(bytes)
-                .map_err(|error| format!("kv_routing_capabilities parse: {error}"))
-                .and_then(parse_native_layout)
-                .map(Some),
-            None => Ok(None),
-        };
-        return (Ok(sources), layout);
+        return grpc_sources(worker_url, response, None, None);
     }
 
     let (sources, layout) = tokio::join!(

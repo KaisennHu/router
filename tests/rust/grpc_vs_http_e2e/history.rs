@@ -91,6 +91,7 @@ async fn check_completion_history(rank_count: u32) {
             Some(KvEventSourcesResponse {
                 sources: reported,
                 kv_routing_capabilities: None,
+                cache_metadata: None,
             }),
         )
         .await;

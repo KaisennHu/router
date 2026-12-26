@@ -108,6 +108,10 @@ pub struct RankCapability {
     pub partial_hash_hits: bool,
     pub hash_lookahead_tokens: u32,
     pub speculative_tokens: u32,
+    /// The native RPC reports scheduled drafts independently of hash lookahead.
+    /// Legacy JSON declares configured drafts and cannot opt into that meaning.
+    #[serde(skip)]
+    pub(in crate::kv_index) reports_scheduled_drafts: bool,
     /// Groups whose cache lookup actually drops a trailing proof unit for this
     /// worker role. With speculation and zero hash lookahead, report an empty
     /// list if the engine skips the drop. EAGLE group IDs describe model
@@ -315,7 +319,9 @@ impl CacheCapabilities {
             return Err("KV layout requires prefix caching and full-width sha256_cbor hashes");
         }
         let tail_drop_groups = rank.tail_drop_groups.as_deref().unwrap_or_default();
-        if (rank.speculative_tokens == 0 && rank.hash_lookahead_tokens != 0)
+        if (!rank.reports_scheduled_drafts
+            && rank.speculative_tokens == 0
+            && rank.hash_lookahead_tokens != 0)
             || (rank.speculative_tokens != 0
                 && rank.hash_lookahead_tokens == 0
                 && rank.tail_drop_groups.is_none())
