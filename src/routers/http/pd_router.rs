@@ -3,8 +3,8 @@
 use super::dp_utils;
 use super::pd_kv_state::PdKvState;
 use super::pd_types::{
-    Loads, ObservedPdSelection, PDRouterError, PdAttempt, PdLoadManager, PdPrefillInput,
-    PdRequestContext,
+    DecodeBooking, Loads, ObservedPdSelection, PDRouterError, PdAttempt, PdLoadManager,
+    PdPrefillInput, PdRequestContext,
 };
 use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
 use crate::core::worker::{fetch_worker_load, flush_worker_cache};
@@ -12,7 +12,7 @@ use crate::core::{
     BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig, Worker, WorkerRegistry,
     WorkerType,
 };
-use crate::policies::pd::{decode_policy_can_defer, select_pair};
+use crate::policies::pd::{decode_policy_can_defer, try_select_pair, NoPair};
 use crate::policies::WorkerTokenInputs;
 use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
 use crate::routers::header_utils;
@@ -88,20 +88,41 @@ pub struct PdRouterBase {
 }
 
 /// Build the workers backing one server URL, one per engine the server fronts.
-fn build_dp_workers(
+async fn build_dp_workers(
     url: &str,
     dp_size: usize,
     worker_type: WorkerType,
     api_key: Option<Arc<str>>,
     circuit_breaker_config: &CircuitBreakerConfig,
     health_config: Option<&HealthConfig>,
+    grpc_admission: bool,
 ) -> Result<Vec<Arc<dyn Worker>>, String> {
-    let (base_url, _) = dp_utils::parse_worker_url(url);
+    let (base_url, pinned) = dp_utils::parse_worker_url(url);
+    // Keep the existing rank mapping. A global DP size is not evidence that
+    // this frontend can address every rank (in particular with hybrid DP).
+    let window = if crate::backend::is_grpc_url(url) {
+        let info = crate::backend::control::grpc_pd_worker_info(url, api_key.as_deref()).await;
+        let window = info.filter(|_| grpc_admission).and_then(|info| {
+            let addressable = pinned.is_some()
+                || dp_size > 1
+                || info.parallelism.is_some_and(|p| p.data_parallel_size == 1);
+            usize::try_from(info.max_running_requests)
+                .ok()
+                .filter(|&n| addressable && n > 0)
+        });
+        if grpc_admission {
+            info!(worker = %url, ?window, "gRPC P/D local running window per rank");
+        }
+        window
+    } else {
+        None
+    };
 
     // DPAwareWorker strips the @rank suffix in endpoint_url(), preventing
     // IPv6+DP URL corruption where HTTP clients read @N as userinfo (RFC 3986).
     let dp_worker = |rank: usize| -> Arc<dyn Worker> {
         let worker = DPAwareWorker::new(base_url.clone(), rank, dp_size, worker_type.clone())
+            .with_pd_running_window(window)
             .with_selected_worker_api_key(api_key.clone())
             .with_circuit_breaker_config(circuit_breaker_config.clone());
         let worker = match health_config {
@@ -117,6 +138,7 @@ fn build_dp_workers(
             Some(rank) => dp_worker(rank),
             None => {
                 let worker = BasicWorker::new(url.to_string(), worker_type.clone())
+                    .with_pd_running_window(window)
                     .with_selected_worker_api_key(api_key.clone())
                     .with_dp_size(dp_size)
                     .with_circuit_breaker_config(circuit_breaker_config.clone());
@@ -255,6 +277,7 @@ impl PdRouterBase {
         context: &PdRequestContext<'_>,
     ) -> Option<(ObservedPdSelection, PdAttempt)> {
         self.select_and_admit_with(prefill_workers, decode_workers, context, false)
+            .ok()
     }
 
     /// Admission with a deferred decode commitment.
@@ -272,7 +295,7 @@ impl PdRouterBase {
         decode_workers: &[Arc<dyn Worker>],
         context: &PdRequestContext<'_>,
         defer_decode: bool,
-    ) -> Option<(ObservedPdSelection, PdAttempt)> {
+    ) -> Result<(ObservedPdSelection, PdAttempt), NoPair> {
         let prefill_policy = self.policy_registry.get_prefill_policy();
         let decode_policy = self.policy_registry.get_decode_policy();
         let pairs = self
@@ -284,6 +307,7 @@ impl PdRouterBase {
         // Deferred selection has no prefill pair. When any hybrid pairs are
         // configured, commit decode at admission for the entire pool.
         let defer = defer_decode && decode_policy_can_defer(decode_policy.as_ref(), &context);
+        let mut failure = NoPair::Unavailable;
         let admitted = {
             // Keep the source guards until admission has committed the selection.
             let mut prefill_validated = None;
@@ -302,7 +326,7 @@ impl PdRouterBase {
                     },
                     ..context.clone()
                 };
-                let selection = select_pair(
+                let selection = try_select_pair(
                     loads,
                     prefill_workers,
                     decode_workers,
@@ -310,14 +334,29 @@ impl PdRouterBase {
                     decode_policy.as_ref(),
                     &context,
                     !defer,
-                )?;
+                )
+                .map_err(|error| failure = error)
+                .ok()?;
                 let prediction = (!context.probe)
                     .then(|| prefill_workers.get(selection.prefill.worker_index))
                     .flatten()
                     .and_then(|worker| context.prefill_prediction(worker.url()));
                 Some((selection, prediction))
             };
-            self.pd_load.admit_with(select, !defer && !context.probe)
+            let booking = if context.probe {
+                DecodeBooking::None
+            } else if !defer {
+                DecodeBooking::Pending
+            } else if self.pd_load.capacity.is_some()
+                && decode_workers
+                    .iter()
+                    .any(|w| w.pd_running_window().is_some())
+            {
+                DecodeBooking::Provisional
+            } else {
+                DecodeBooking::None
+            };
+            self.pd_load.admit_with(select, booking)
         };
         if let Some((selection, attempt)) = &admitted {
             let deferred = attempt.decode_pending_commit();
@@ -369,7 +408,7 @@ impl PdRouterBase {
                 "P/D admission"
             );
         }
-        admitted
+        admitted.ok_or(failure)
     }
 
     // Private helper method to perform health check on a new server
@@ -564,7 +603,9 @@ impl PdRouterBase {
             api_key,
             &self.circuit_breaker_config,
             None,
+            self.pd_load.capacity.is_some(),
         )
+        .await
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
         if workers
@@ -867,6 +908,10 @@ impl PdRouterBase {
             )
         });
         let decode_workers = decode_urls.iter().map(|url| (url, WorkerType::Decode));
+        let grpc_admission = ctx.router_config.grpc_pd_admission
+            && prefill_base_urls
+                .iter()
+                .any(|url| crate::backend::is_grpc_url(url));
         for (url, worker_type) in prefill_workers.chain(decode_workers) {
             let dp_size = dp_utils::discover_dp_size(&ctx.client, url, fallback_dp_size).await;
             for worker in build_dp_workers(
@@ -876,7 +921,10 @@ impl PdRouterBase {
                 worker_auth.key_for(url),
                 &core_cb_config,
                 Some(&health_config),
-            )? {
+                grpc_admission,
+            )
+            .await?
+            {
                 ctx.worker_registry.register(worker);
             }
         }
@@ -981,7 +1029,9 @@ impl PdRouterBase {
         Ok(PdRouterBase {
             worker_auth,
             kv_state,
-            pd_load: Arc::new(PdLoadManager::default()),
+            pd_load: Arc::new(PdLoadManager::new(
+                grpc_admission.then_some(&ctx.router_config),
+            )),
             worker_registry: Arc::clone(&ctx.worker_registry),
             policy_registry: Arc::clone(&ctx.policy_registry),
             worker_startup_timeout_secs: ctx.router_config.worker_startup_timeout_secs,
@@ -1169,6 +1219,7 @@ impl PdRouterBase {
             decode_pricing: None,
             route: "/health_generate",
             probe: true,
+            prefill_bypass: false,
         };
         let (selection, _attempt) =
             match self.select_and_admit(prefill_workers, decode_workers, &context) {
@@ -2113,6 +2164,7 @@ mod tests {
             decode_pricing: None,
             route: "/health_generate",
             probe: true,
+            prefill_bypass: false,
         };
         let (selection, attempt) = router
             .select_and_admit(&prefill_workers, &decode_workers, &context)
@@ -2198,6 +2250,7 @@ mod tests {
             decode_pricing: None,
             route: "/health_generate",
             probe: true,
+            prefill_bypass: false,
         };
         let (_, attempt) = router
             .select_and_admit(
@@ -2232,6 +2285,7 @@ mod tests {
             decode_pricing: None,
             route: "/health_generate",
             probe: true,
+            prefill_bypass: false,
         };
         assert!(router.select_and_admit(&empty, &empty, &context).is_none());
         assert!(router.pd_load.snapshot().is_empty());
@@ -3504,7 +3558,7 @@ mod admission_tests {
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker};
     use crate::kv_decision::{KvDecisionOutcome, KvDecisionStage};
-    use crate::policies::pd::select_decode;
+    use crate::policies::pd::{select_decode, select_pair};
     use crate::policies::{AffinityKey, KvAwarePolicy, RequestHeaders, RoundRobinPolicy};
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
@@ -4004,6 +4058,7 @@ mod admission_tests {
             decode_pricing: None,
             route: "/v1/completions",
             probe: false,
+            prefill_bypass: false,
         }
     }
 
@@ -4234,6 +4289,7 @@ mod admission_tests {
             decode_pricing: None,
             route: "/v1/completions",
             probe: false,
+            prefill_bypass: false,
         }
     }
 
@@ -4367,7 +4423,7 @@ mod admission_tests {
                             context.prefill_prediction(p[selection.prefill.worker_index].url());
                         Some((selection, prediction))
                     },
-                    false,
+                    DecodeBooking::None,
                 )
                 .unwrap();
             assert_eq!(selection.prefill.new_prefill_tokens, Some(1));
@@ -4859,6 +4915,68 @@ mod admission_tests {
     }
 
     #[test]
+    fn grpc_rank_window_is_atomic_and_provisional_decode_is_returned_on_cancel() {
+        let p = pool("p", 1);
+        let d = [Arc::new(
+            BasicWorker::new("grpc://d".into(), WorkerType::Decode).with_pd_running_window(Some(1)),
+        ) as Arc<dyn Worker>];
+        let manager = PdLoadManager::new(Some(&Default::default()));
+        let policy = KvAwarePolicy::default();
+        let claim = || {
+            manager.admit_with(
+                |loads| {
+                    select_pair(loads, &p, &d, &policy, &policy, &context(), false)
+                        .map(|pick| (pick, None))
+                },
+                DecodeBooking::Provisional,
+            )
+        };
+        let admitted = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..16).map(|_| scope.spawn(claim)).collect();
+            threads
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(admitted.len(), 1);
+        let attempt = &admitted[0].1;
+        // A failed bypass must leave the provisional D reservation intact.
+        assert!(manager.commit_decode(attempt, |_| None).is_none());
+        assert!(claim().is_none());
+        drop(admitted);
+        assert!(manager.snapshot().is_empty());
+        assert!(claim().is_some());
+    }
+
+    #[test]
+    fn grpc_pair_filter_respects_compatibility_and_opt_in_prefill_bypass() {
+        let p = [Arc::new(
+            BasicWorker::new(
+                "grpc://p".into(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )
+            .with_pd_running_window(Some(1)),
+        ) as Arc<dyn Worker>];
+        let d = pool("d", 2);
+        let manager = Arc::new(PdLoadManager::new(Some(&Default::default())));
+        let (_, _held) = admit(&manager, &p, &d);
+        let loads = manager.snapshot();
+        let policy = KvAwarePolicy::default();
+        let pick = |ctx: &PdRequestContext<'_>| {
+            try_select_pair(&loads, &p, &d, &policy, &policy, ctx, true)
+        };
+        let mut ctx = context();
+        assert!(matches!(pick(&ctx), Err(NoPair::AtCapacity)));
+        ctx.prefill_bypass = true;
+        assert!(pick(&ctx).is_ok());
+        let pairs = HashSet::new();
+        ctx.worker_pairs = Some(&pairs);
+        assert!(matches!(pick(&ctx), Err(NoPair::Unavailable)));
+    }
+
+    #[test]
     fn concurrent_admission_samples_and_reserves_atomically() {
         let manager = Arc::new(PdLoadManager::default());
         let handles: Vec<_> = (0..32)
@@ -5195,6 +5313,7 @@ mod admission_tests {
                 decode_pricing: None,
                 route: "/v1/completions",
                 probe: false,
+                prefill_bypass: false,
             }
         }
 

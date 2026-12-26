@@ -24,6 +24,7 @@ impl PdRuntime {
             defer_decode,
         )
         .await
+        .ok()
     }
 
     /// `router_prompts` replaces backend rendering with the router's own
@@ -39,7 +40,7 @@ impl PdRuntime {
         forward_policy_headers: bool,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
         defer_decode: bool,
-    ) -> Option<Admission> {
+    ) -> Result<Admission, pd::NoPair> {
         let prefill_policy = self.policy_registry.get_prefill_policy();
         let decode_policy = self.policy_registry.get_decode_policy();
         let text = [prefill_policy.as_ref(), decode_policy.as_ref()]
@@ -155,6 +156,7 @@ impl PdRuntime {
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
             route: path,
             probe: false,
+            prefill_bypass: self.prefill_bypass.get().is_some(),
         };
         // Existing deployments configure a common connector. Discovery parses
         // registrations with that connector; no new pair compatibility is
@@ -165,7 +167,7 @@ impl PdRuntime {
             &context,
             defer_decode,
         )?;
-        Some(Admission {
+        Ok(Admission {
             selection,
             attempt,
             decode_tokens: decode_cache.map(|_| decode_tokens),

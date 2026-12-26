@@ -1162,6 +1162,7 @@ mod test_pd_routing {
                 mode,
                 pd_kv_event_sources: Default::default(),
                 pd_worker_pairs: Default::default(),
+                grpc_pd_admission: true,
                 kv_event_strict_recovery: false,
                 mooncake_store_events: None,
                 policy,

@@ -243,6 +243,11 @@ pub trait Worker: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Local P/D dispatch window advertised by this gRPC worker generation.
+    fn pd_running_window(&self) -> Option<usize> {
+        None
+    }
+
     /// Transform a request for DP-aware routing
     async fn prepare_request(&self, req: serde_json::Value) -> WorkerResult<serde_json::Value> {
         Ok(req)
@@ -590,6 +595,7 @@ impl WorkerLoad {
 pub struct BasicWorker {
     metadata: WorkerMetadata,
     dp_size: Option<usize>,
+    pd_running_window: Option<usize>,
     http_api_key: Option<Arc<str>>,
     grpc_health_api_key: Option<Arc<str>>,
     load: Arc<WorkerLoad>,
@@ -634,6 +640,7 @@ impl BasicWorker {
         Self {
             metadata,
             dp_size: None,
+            pd_running_window: None,
             http_api_key: None,
             grpc_health_api_key: None,
             load: Arc::default(),
@@ -648,6 +655,11 @@ impl BasicWorker {
 
     pub fn with_labels(mut self, labels: std::collections::HashMap<String, String>) -> Self {
         self.metadata.labels = labels;
+        self
+    }
+
+    pub(crate) fn with_pd_running_window(mut self, window: Option<usize>) -> Self {
+        self.pd_running_window = window;
         self
     }
 
@@ -853,6 +865,10 @@ impl Worker for BasicWorker {
         &self.circuit_breaker
     }
 
+    fn pd_running_window(&self) -> Option<usize> {
+        self.pd_running_window
+    }
+
     fn dp_size(&self) -> Option<usize> {
         self.dp_size
     }
@@ -884,6 +900,11 @@ impl DPAwareWorker {
             dp_size,
             base_url,
         }
+    }
+
+    pub(crate) fn with_pd_running_window(mut self, window: Option<usize>) -> Self {
+        self.base_worker = self.base_worker.with_pd_running_window(window);
+        self
     }
 
     pub(crate) fn with_discovery_metrics(mut self) -> Self {
@@ -1005,6 +1026,10 @@ impl Worker for DPAwareWorker {
 
     fn dp_rank(&self) -> Option<usize> {
         Some(self.dp_rank)
+    }
+
+    fn pd_running_window(&self) -> Option<usize> {
+        self.base_worker.pd_running_window()
     }
 
     fn dp_size(&self) -> Option<usize> {

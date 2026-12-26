@@ -131,6 +131,7 @@ impl PdRuntime {
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
             route: &input.route,
             probe: false,
+            prefill_bypass: false,
         };
         let committed = {
             // Keep the source guards until the deferred Decode commit finishes.

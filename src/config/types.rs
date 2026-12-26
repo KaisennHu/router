@@ -29,6 +29,10 @@ fn default_sse_forward_stall_timeout_secs() -> u64 {
     DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
 }
 
+fn default_grpc_pd_admission() -> bool {
+    true
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -44,6 +48,9 @@ pub struct RouterConfig {
     /// Explicit routing pairs by Prefill base URL for a heterogeneous P/D pool.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pd_worker_pairs: HashMap<String, Vec<String>>,
+    /// Reserve local Prefill and Decode slots using gRPC worker running windows.
+    #[serde(default = "default_grpc_pd_admission")]
+    pub grpc_pd_admission: bool,
     /// Opt in to hiding KV placement until a complete authoritative recovery.
     #[serde(default)]
     pub kv_event_strict_recovery: bool,
@@ -1473,6 +1480,7 @@ impl Default for RouterConfig {
             },
             pd_kv_event_sources: HashMap::new(),
             pd_worker_pairs: Default::default(),
+            grpc_pd_admission: default_grpc_pd_admission(),
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::Random,
@@ -1800,6 +1808,19 @@ mod tests {
                 .unwrap()
                 .kv_event_strict_recovery
         );
+    }
+
+    #[test]
+    fn grpc_pd_admission_defaults_on_for_older_configs() {
+        let mut config = RouterConfig::default();
+        assert!(config.grpc_pd_admission);
+        config.grpc_pd_admission = false;
+        let mut json = serde_json::to_value(config).unwrap();
+        let disabled: RouterConfig = serde_json::from_value(json.clone()).unwrap();
+        assert!(!disabled.grpc_pd_admission);
+        json.as_object_mut().unwrap().remove("grpc_pd_admission");
+        let old: RouterConfig = serde_json::from_value(json).unwrap();
+        assert!(old.grpc_pd_admission);
     }
 
     #[test]
@@ -2450,6 +2471,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            grpc_pd_admission: true,
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::PowerOfTwo {
@@ -2528,6 +2550,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            grpc_pd_admission: true,
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::CacheAware {
@@ -2606,6 +2629,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            grpc_pd_admission: true,
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::RoundRobin,

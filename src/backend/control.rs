@@ -114,43 +114,30 @@ pub fn grpc_engine_version_older_than_0_30(version: &str) -> bool {
 }
 
 pub async fn warn_old_grpc_pd_workers<'a>(urls: impl IntoIterator<Item = &'a str>) {
-    warn_old_grpc_pd_workers_with_auth(urls, &super::WorkerAuth::default()).await;
-}
-
-/// Log when a gRPC P/D worker will abort every decode. Health checks pass on
-/// vLLM 0.29.x; the float-port failure only shows up on the first request.
-pub(crate) async fn warn_old_grpc_pd_workers_with_auth<'a>(
-    urls: impl IntoIterator<Item = &'a str>,
-    auth: &super::WorkerAuth,
-) {
     for url in urls {
-        if !crate::backend::is_grpc_url(url) {
-            continue;
-        }
-        match get_grpc_server_info_with_auth(
-            url,
-            auth.key_for(url).as_deref(),
-            Duration::from_secs(2),
-        )
-        .await
-        {
-            Ok(info) if grpc_engine_version_older_than_0_30(&info.engine_version) => {
-                tracing::warn!(
-                    worker = %url,
-                    engine_version = %info.engine_version,
-                    "gRPC P/D worker is older than vLLM 0.30.0; every decode aborts because connector ports and block ids arrive as floats. Upgrade the worker. Upgrading the router does not fix this."
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(
-                    worker = %url,
-                    %error,
-                    "could not read the gRPC P/D worker engine version"
-                );
-            }
+        if crate::backend::is_grpc_url(url) {
+            grpc_pd_worker_info(url, None).await;
         }
     }
+}
+
+/// Reuse the startup compatibility probe for the scheduler window. A missing
+/// Control RPC must not prevent routing to an otherwise healthy engine.
+pub(crate) async fn grpc_pd_worker_info(url: &str, api_key: Option<&str>) -> Option<ServerInfo> {
+    let info = get_grpc_server_info_with_auth(url, api_key, Duration::from_secs(2))
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(worker = %url, %error, "could not read the gRPC P/D worker engine version or running window");
+        })
+        .ok()?;
+    if grpc_engine_version_older_than_0_30(&info.engine_version) {
+        tracing::warn!(
+            worker = %url,
+            engine_version = %info.engine_version,
+            "gRPC P/D worker is older than vLLM 0.30.0; every decode aborts because connector ports and block ids arrive as floats. Upgrade the worker. Upgrading the router does not fix this."
+        );
+    }
+    Some(info)
 }
 
 pub fn server_info_json(info: &ServerInfo) -> Value {

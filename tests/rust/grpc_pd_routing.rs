@@ -631,6 +631,265 @@ async fn grpc_pd_hands_prefill_kv_params_to_decode() {
     assert!(prefill.aborts().is_empty() && decode.aborts().is_empty());
 }
 
+async fn wait_for_generate(worker: &MockVllmRsServer, count: usize) {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while worker.captured().len() < count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("request did not reach the worker");
+}
+
+async fn wait_for_capacity_waiter(handle: &PrometheusHandle) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !handle
+            .render()
+            .lines()
+            .any(|line| line == "vllm_router_capacity_queue_requests 1")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("request should queue before either leg is sent");
+}
+
+/// #610: rank 0 owns 32 of the 33 prompt tokens. Its prefix should win up to
+/// the advertised window, yield to rank 1, then win again after a release.
+#[tokio::test]
+async fn grpc_pd_admission_limits_hot_rank_and_waits_when_both_are_full() {
+    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
+
+    let gate = HoldGate::hold_all();
+    let publishers = [KvPublisher::bind(), KvPublisher::bind()];
+    let mut layout = publishers[0].layout("mock-model", 16);
+    let mut other = layout.ranks[0].clone();
+    other.rank = 1;
+    layout.ranks.push(other);
+    let sources = KvEventSourcesResponse {
+        sources: publishers
+            .iter()
+            .enumerate()
+            .map(|(rank, publisher)| pb::KvEventSource {
+                transport: "zmq".into(),
+                endpoint: publisher.endpoint.clone(),
+                replay_endpoint: publisher.replay_endpoint.clone(),
+                topic: kv_fixture::TOPIC.into(),
+                data_parallel_rank: Some(rank as u32),
+                encoding: "msgpack".into(),
+                schema_version: 1,
+                ..Default::default()
+            })
+            .collect(),
+        kv_routing_capabilities: Some(serde_json::to_vec(&layout).unwrap()),
+    };
+    let mut state = MockVllmRs {
+        hold: Some(gate.clone()),
+        finish_kv_transfer_params: Some(prefill_kv()),
+        ..Default::default()
+    };
+    state.server_info.max_running_requests = 2;
+    state.server_info.kv_block_size = 16;
+    state.server_info.parallelism = Some(pb::ParallelismInfo {
+        data_parallel_size: 2,
+        ..Default::default()
+    });
+    let prefill = MockVllmRsServer::spawn_with_control(state, Some(sources)).await;
+    let decode = MockVllmRsServer::spawn().await;
+    let policy = serde_json::from_value(json!({"type": "kv_aware"})).unwrap();
+    let router = pd_router_with_pools(&[&prefill], &decode, 2, policy).await;
+    let prompt: Vec<u32> = (0..33).collect();
+    tokio::join!(
+        publishers[0].restore(&prompt[..32], 16),
+        publishers[1].restore_rank(&[77; 16], 16, 1)
+    );
+    router.pin_test_token_ids(prompt);
+    let mut request = chat(false);
+    request.model = Some("mock-model".into());
+    let send = || router.route_chat(None, &request, None);
+    let mut held = Vec::new();
+    for (index, rank) in ["0", "0", "1", "1"].into_iter().enumerate() {
+        let mut pending = Box::pin(send());
+        tokio::select! {
+            response = &mut pending => panic!("expected held P, got {}", response.status()),
+            _ = wait_for_generate(&prefill, index + 1) => {}
+        }
+        assert_eq!(prefill.captured()[index].dp_rank.as_deref(), Some(rank));
+        held.push(pending);
+    }
+
+    // A scoped recorder keeps concurrent tests out of this unlabelled gauge.
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let queue_depth = recorder.handle();
+    let mut fifth = Box::pin(send());
+    tokio::select! {
+        response = &mut fifth => panic!("expected both P ranks full, got {}", response.status()),
+        _ = wait_for_capacity_waiter(&queue_depth) => {}
+    }
+    assert_eq!(prefill.captured().len(), 4);
+    gate.release();
+    // Poll only one of the four held requests to completion, freeing P0.
+    assert!(held.remove(0).await.status().is_success());
+    assert!(fifth.await.status().is_success());
+    assert_eq!(prefill.captured()[4].dp_rank.as_deref(), Some("0"));
+    for call in held {
+        assert!(call.await.status().is_success());
+    }
+    assert_eq!((prefill.captured().len(), decode.captured().len()), (5, 5));
+}
+
+#[tokio::test]
+async fn grpc_pd_admission_counts_pending_and_active_decode_unless_disabled() {
+    use vllm_router_rs::routers::RouterFactory;
+
+    for enabled in [true, false] {
+        let p_gate = HoldGate::hold_all();
+        let gate = HoldGate::hold_all();
+        let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            hold: Some(p_gate.clone()),
+            finish_kv_transfer_params: Some(prefill_kv()),
+            ..Default::default()
+        })
+        .await;
+        let mut state = MockVllmRs {
+            hold: Some(gate.clone()),
+            ..Default::default()
+        };
+        state.server_info.max_running_requests = 1;
+        state.server_info.parallelism = Some(vllm_router_rs::backend::pb::ParallelismInfo {
+            data_parallel_size: 1,
+            ..Default::default()
+        });
+        let decode = MockVllmRsServer::spawn_with_state(state).await;
+        // NIXL pull + kv_aware D normally defers Decode selection until P returns.
+        let config = RouterConfig {
+            grpc_pd_admission: enabled,
+            queue_timeout_secs: 1,
+            ..kv_decode_config(&prefill.grpc_url, &decode.grpc_url)
+        };
+        let router = RouterFactory::create_router(&create_test_context(config))
+            .await
+            .unwrap();
+        let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
+        router.pin_test_token_ids(vec![1, 2, 3]);
+        let request = chat(false);
+        let send = || router.route_chat(None, &request, None);
+        let mut first = Box::pin(send());
+        tokio::select! {
+            response = &mut first => panic!("expected held P, got {}", response.status()),
+            _ = wait_for_generate(&prefill, 1) => {}
+        }
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let queue_depth = recorder.handle();
+        let mut second = Box::pin(send());
+        if enabled {
+            tokio::select! {
+                response = &mut second => panic!("expected pending D, got {}", response.status()),
+                _ = wait_for_capacity_waiter(&queue_depth) => {}
+            }
+            assert_eq!((prefill.captured().len(), decode.captured().len()), (1, 0));
+        }
+        p_gate.release();
+        tokio::select! {
+            response = &mut first => panic!("expected held D, got {}", response.status()),
+            _ = wait_for_generate(&decode, 1) => {}
+        }
+        if enabled {
+            let response = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+                .await
+                .expect("capacity wait exceeded deadline");
+            assert_eq!(response.status(), 503);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("capacity_queue_timeout"));
+            assert_eq!((prefill.captured().len(), decode.captured().len()), (1, 1));
+            gate.release();
+            assert!(first.await.status().is_success());
+            assert!(send().await.status().is_success());
+        } else {
+            tokio::select! {
+                response = &mut second => panic!("expected another held D, got {}", response.status()),
+                _ = wait_for_generate(&decode, 2) => {}
+            }
+            gate.release();
+            assert!(first.await.status().is_success());
+            assert!(second.await.status().is_success());
+        }
+        assert_eq!((prefill.captured().len(), decode.captured().len()), (2, 2));
+    }
+}
+
+#[tokio::test]
+async fn grpc_pd_admission_refreshes_queued_placement_after_worker_replacement() {
+    use std::sync::Arc;
+    use vllm_router_rs::core::{BasicWorker, WorkerType};
+
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: Some(prefill_kv()),
+        ..Default::default()
+    })
+    .await;
+    let gate = HoldGate::hold_all();
+    let mut state = MockVllmRs {
+        hold: Some(gate.clone()),
+        ..Default::default()
+    };
+    state.server_info.max_running_requests = 1;
+    state.server_info.parallelism = Some(vllm_router_rs::backend::pb::ParallelismInfo {
+        data_parallel_size: 1,
+        ..Default::default()
+    });
+    let old = MockVllmRsServer::spawn_with_state(state).await;
+    let new = MockVllmRsServer::spawn().await;
+    let router = pd_router(&prefill, &old).await;
+    let request = chat(false);
+    let mut held = Box::pin(router.route_chat(None, &request, None));
+    tokio::select! {
+        response = &mut held => panic!("expected held D, got {}", response.status()),
+        _ = wait_for_generate(&old, 1) => {}
+    }
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let queue_depth = recorder.handle();
+    let registry = router.worker_registry();
+    let mut waiting = Box::pin(router.route_chat(None, &request, None));
+    tokio::select! {
+        response = &mut waiting => panic!("expected full D, got {}", response.status()),
+        _ = wait_for_capacity_waiter(&queue_depth) => {}
+    }
+    let worker = registry.get_by_url(&old.grpc_url).unwrap();
+    worker.set_healthy(false);
+    assert_eq!(waiting.await.status(), 503);
+    assert!(queue_depth
+        .render()
+        .lines()
+        .any(|line| line == r#"vllm_router_pd_errors_total{error_type="server_selection"} 1"#));
+    worker.set_healthy(true);
+
+    let mut next = Box::pin(router.route_chat(None, &request, None));
+    tokio::select! {
+        response = &mut next => panic!("expected full D, got {}", response.status()),
+        _ = wait_for_capacity_waiter(&queue_depth) => {}
+    }
+    // No load is released. The next membership check must see the new D
+    // even when the replacement has no advertised window.
+    registry.remove_by_url(&old.grpc_url).unwrap();
+    registry.register(Arc::new(BasicWorker::new(
+        new.grpc_url.clone(),
+        WorkerType::Decode,
+    )));
+    assert!(next.await.status().is_success());
+    assert_eq!((old.captured().len(), new.captured().len()), (1, 1));
+    gate.release();
+    assert!(held.await.status().is_success());
+}
+
 #[tokio::test]
 async fn grpc_pd_selects_decode_after_prefill_finishes() {
     check_grpc_deferred_decode(false, false).await;
@@ -1143,7 +1402,7 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
     }
 }
 
-fn bypass_config(p: &str, d: &str) -> RouterConfig {
+fn kv_decode_config(p: &str, d: &str) -> RouterConfig {
     RouterConfig {
         mode: RoutingMode::VllmPrefillDecode {
             prefill_urls: vec![(p.into(), None)],
@@ -1160,7 +1419,7 @@ fn bypass_config(p: &str, d: &str) -> RouterConfig {
 #[test]
 fn bypass_validates_thresholds_before_startup() {
     use vllm_router_rs::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy::*};
-    let router = bypass_config("grpc://p", "grpc://d");
+    let router = kv_decode_config("grpc://p", "grpc://d");
     let mut config = PdPrefillBypassConfig::default();
     assert!(config.prepare(&router).unwrap().is_none());
     for policy in [BusyPrefill, ShortSuffixOrBusyPrefill] {
@@ -1200,7 +1459,7 @@ async fn grpc_pd_bypass_capacity_probe_respects_plaintext_auth_opt_in() {
         let config = RouterConfig {
             api_key: Some("worker-secret".into()),
             allow_plaintext_grpc_worker_auth,
-            ..bypass_config(&prefill.grpc_url, &decode.grpc_url)
+            ..kv_decode_config(&prefill.grpc_url, &decode.grpc_url)
         };
         let bypass = pd::PdPrefillBypassConfig {
             policy: Some(pd::PdPrefillBypassPolicy::BusyPrefill),
@@ -1270,7 +1529,7 @@ async fn grpc_pd_bypass_sends_ordinary_decode_requests_without_retrying_errors()
     let config = RouterConfig {
         api_key: Some("worker-secret".into()),
         allow_plaintext_grpc_worker_auth: true,
-        ..bypass_config(&prefill.grpc_url, &decode.grpc_url)
+        ..kv_decode_config(&prefill.grpc_url, &decode.grpc_url)
     };
     let bypass = pd::PdPrefillBypassConfig {
         policy: Some(pd::PdPrefillBypassPolicy::ShortSuffix),

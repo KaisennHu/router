@@ -82,6 +82,8 @@ class Router:
             If not specified, uses the main policy. Default: None
         decode_policy: Decode policy for the PD router, including IGW mode.
             If not specified, uses the main policy. Default: None
+        disable_grpc_pd_admission: Disable local admission against gRPC Prefill
+            and Decode running windows. Default: False
         router_temperature: Softmax temperature for kv_aware. Default: 0.0
         kv_penalty_host: Host-tier transfer credit for kv_aware. Default: 0.8
         kv_penalty_external: External-tier transfer credit for kv_aware. Default: 0.6

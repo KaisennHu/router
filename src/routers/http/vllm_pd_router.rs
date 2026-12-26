@@ -97,6 +97,8 @@ struct ConcurrentDispatch {
 }
 
 struct GrpcPdWorkers {
+    revision: u64,
+    arrival: tokio::time::Instant,
     prefill: Vec<Arc<dyn Worker>>,
     decode: Vec<Arc<dyn Worker>>,
 }
@@ -1768,6 +1770,7 @@ impl PdRuntime {
     }
 
     fn available_grpc_workers(&self) -> Result<GrpcPdWorkers, Box<Response>> {
+        let revision = self.pd_router.worker_registry.revision();
         let prefill_workers: Vec<Arc<dyn Worker>> = self
             .pd_router
             .worker_registry
@@ -1797,6 +1800,8 @@ impl PdRuntime {
             ));
         }
         Ok(GrpcPdWorkers {
+            revision,
+            arrival: tokio::time::Instant::now(),
             prefill: prefill_workers,
             decode: decode_workers,
         })
@@ -1951,12 +1956,6 @@ impl VllmPDRouter {
             };
 
             // Create underlying PD router with provided worker lists
-            let grpc_workers: Vec<String> = prefill_urls
-                .iter()
-                .map(|(url, _)| url.clone())
-                .chain(decode_urls.iter().cloned())
-                .filter(|url| crate::backend::is_grpc_url(url))
-                .collect();
             let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
             let grpc_frontend = grpc_frontend.with_worker_auth(pd_router.worker_auth.clone());
 
@@ -2020,14 +2019,6 @@ impl VllmPDRouter {
                     }
                 }
                 info!("Mooncake bootstrap query complete for all prefill nodes");
-            }
-
-            if !grpc_workers.is_empty() {
-                crate::backend::control::warn_old_grpc_pd_workers_with_auth(
-                    grpc_workers.iter().map(String::as_str),
-                    &pd_router.worker_auth,
-                )
-                .await;
             }
 
             Ok(Self {
@@ -3882,7 +3873,7 @@ mod tests {
                                 Some(prediction()),
                             ))
                         },
-                        true,
+                        crate::routers::http::pd_types::DecodeBooking::Pending,
                     )
                     .unwrap();
                 attempt.attach_workers(prefill.clone(), decode.clone());

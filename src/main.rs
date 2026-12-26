@@ -158,6 +158,10 @@ struct CliArgs {
     #[arg(long = "pd-pair", action = ArgAction::Append, value_name = "PREFILL=DECODE[,DECODE...]")]
     pd_pair: Vec<String>,
 
+    /// Disable local admission against gRPC Prefill and Decode running windows.
+    #[arg(long)]
+    disable_grpc_pd_admission: bool,
+
     /// Static KV event publishers for KV-aware prefill or decode workers.
     /// Specify "URL=ZMQ_PUB_ENDPOINT[,ENDPOINT...]" once per worker in DP-rank
     /// order. Block size defaults to 16.
@@ -719,6 +723,7 @@ impl CliArgs {
             mode,
             pd_kv_event_sources: kv_sources.pd,
             pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
+            grpc_pd_admission: !self.disable_grpc_pd_admission,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
@@ -1024,6 +1029,26 @@ mod tests {
         let args =
             CliArgs::try_parse_from(["vllm-router", "--kv-connector", "mooncake-v2"]).unwrap();
         assert_eq!(args.kv_connector, KvConnector::MooncakeV2);
+    }
+
+    #[test]
+    fn grpc_pd_admission_is_opt_out() {
+        for disabled in [false, true] {
+            let mut argv = vec![
+                "vllm-router",
+                "--vllm-pd-disaggregation",
+                "--decode",
+                "grpc://127.0.0.1:8001",
+            ];
+            if disabled {
+                argv.push("--disable-grpc-pd-admission");
+            }
+            let config = CliArgs::try_parse_from(argv)
+                .unwrap()
+                .to_router_config(vec![("grpc://127.0.0.1:8000".to_owned(), None)])
+                .unwrap();
+            assert_eq!(config.grpc_pd_admission, !disabled);
+        }
     }
 
     #[test]

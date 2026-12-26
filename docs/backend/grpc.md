@@ -311,6 +311,38 @@ not report them.
 
 See [KV-aware P/D routing](../load_balancing/kv_aware.md#pd-routing) for layout setup.
 
+### Per-rank admission
+
+By default the router reuses the registration-time `Control.GetServerInfo`
+probe. A positive `max_running_requests` sets a local concurrency window
+for each addressable P and D rank. Set `--intra-node-data-parallel-size`
+for multi-rank workers. To pin a single rank, append `@rank` within that
+range. For example, with two P ranks and one D rank, set the size to 2
+and pin D to `@0`. An unranked URL with the default size qualifies when
+the worker reports DP size 1.
+If the probe fails, the value is zero or the rank is ambiguous, that target
+stays eligible without a window. No periodic load probe is required.
+
+The router reserves both stages before sending P. A deferred D choice holds
+a place until handoff. P releases on prefill completion and D on stream
+termination. With an explicit `--pd-bypass-policy`, P remains unrestricted
+so a busy P cannot prevent a D-only hit. The D window still applies.
+
+When every compatible pair is full, requests wait in a per-model FIFO
+without holding a rank. The router caps these queues at 1,024 requests and
+64 MiB of encoded input plus prompt token IDs in total. The wait budget is
+the shorter of the queue timeout (60 seconds by default) and the request
+timeout. It starts at the initial gRPC pool lookup and includes request
+preparation. Waking a waiter never resets its deadline. The ingress token
+bucket has its own queue. Queue overflow and expiry return HTTP 503 with
+`capacity_queue_full` and `capacity_queue_timeout`, respectively. Monitor
+`vllm_router_capacity_queue_requests`, `vllm_router_capacity_queue_bytes`,
+`vllm_router_capacity_wait_seconds` and `vllm_router_capacity_rejected_total`.
+
+This window cannot account for other routers or a lower admission limit
+shared by ranks on the same frontend. Backend rejections remain possible.
+Use `--disable-grpc-pd-admission` to restore unrestricted placement.
+
 ## Backend Modules
 
 | File | Role |

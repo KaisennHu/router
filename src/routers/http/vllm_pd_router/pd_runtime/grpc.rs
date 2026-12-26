@@ -1,5 +1,6 @@
 //! gRPC transport owns both legs of the same transfer.
 use super::*;
+use crate::admission::capacity::{request_bytes, Decision};
 
 impl PdRuntime {
     /// Shared gRPC P/D admission and dispatch for an already prepared request.
@@ -11,34 +12,80 @@ impl PdRuntime {
         prepared: crate::backend::PreparedRequest,
         workers: GrpcPdWorkers,
     ) -> Response {
-        let GrpcPdWorkers {
-            prefill: prefill_workers,
-            decode: decode_workers,
-        } = workers;
         let router_prompts: Arc<[Vec<u32>]> = Arc::from([prepared.tokenized.token_ids.to_vec()]);
-        let Some(Admission {
-            selection,
-            attempt,
-            decode_tokens,
-            affinity_key,
-        }) = self
-            .admit_pair_with_tokens(
-                &prefill_workers,
-                &decode_workers,
-                &request_json,
-                path,
-                headers,
-                true,
-                Some(&router_prompts),
-                self.decode_commit_can_defer(&prefill_workers),
-            )
-            .await
+        let arrival = workers.arrival;
+        let mut initial = Some(workers);
+        let request = &request_json;
+        let prompts = &router_prompts;
+        let mut select = |queued: bool| {
+            let first = initial.take().filter(|pool| {
+                !queued && pool.revision == self.pd_router.worker_registry.revision()
+            });
+            async move {
+                // A wake does not grant a place. Rebuild membership and prices
+                // from the same prompt IDs before taking the ledger lock.
+                let workers = match first {
+                    Some(workers) => workers,
+                    None => match self.available_grpc_workers() {
+                        Ok(workers) => workers,
+                        Err(_) => return Decision::Unavailable,
+                    },
+                };
+                match self
+                    .admit_pair_with_tokens(
+                        &workers.prefill,
+                        &workers.decode,
+                        request,
+                        path,
+                        headers,
+                        true,
+                        Some(prompts),
+                        self.decode_commit_can_defer(&workers.prefill),
+                    )
+                    .await
+                {
+                    Ok(admission) => Decision::Ready((admission, workers)),
+                    Err(pd::NoPair::AtCapacity) => Decision::Blocked,
+                    Err(pd::NoPair::Unavailable) => {
+                        // An empty pool is already counted by available_grpc_workers.
+                        RouterMetrics::record_pd_error("server_selection");
+                        Decision::Unavailable
+                    }
+                }
+            }
+        };
+        let admitted = if let Some(capacity) = &self.pd_router.pd_load.capacity {
+            let model = request
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let bytes = || {
+                request_bytes(request).saturating_add(std::mem::size_of_val(prompts[0].as_slice()))
+            };
+            match capacity.admit(model, arrival, bytes, select).await {
+                Ok(result) => result,
+                Err(error) => return error.into_response(),
+            }
+        } else {
+            match select(false).await {
+                Decision::Ready(result) => Some(result),
+                _ => None,
+            }
+        };
+        let Some((
+            Admission {
+                selection,
+                attempt,
+                decode_tokens,
+                affinity_key,
+            },
+            workers,
+        )) = admitted
         else {
-            RouterMetrics::record_pd_error("server_selection");
             return (StatusCode::SERVICE_UNAVAILABLE, "No eligible P/D pair").into_response();
         };
-        let prefill_worker = prefill_workers[selection.prefill.worker_index].clone();
-        let decode_worker = decode_workers[selection.decode.worker_index].clone();
+        let prefill_worker = workers.prefill[selection.prefill.worker_index].clone();
+        let decode_worker = workers.decode[selection.decode.worker_index].clone();
         info!(
             "P/D: selected prefill={} [policy:{}], decode={} [policy:{}]",
             prefill_worker.url(),

@@ -93,8 +93,26 @@ impl<'a, 'b> Eligibility<'a, 'b> {
     }
 }
 
-/// Admission decision over the supplied load snapshot. Legacy policies
-/// retain their own selection semantics and text/header inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoPair {
+    Unavailable,
+    AtCapacity,
+}
+
+fn has_room(
+    loads: &impl PdReadLoad,
+    stage: Stage,
+    worker: &dyn Worker,
+    endpoint: &PdEndpoint,
+) -> bool {
+    worker.pd_running_window().is_none_or(|window| {
+        let sample = loads.sample(stage, endpoint);
+        sample.requests + sample.reserved < window
+    })
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn select_pair(
     loads: &impl PdReadLoad,
     prefill_workers: &[Arc<dyn Worker>],
@@ -104,19 +122,69 @@ pub(crate) fn select_pair(
     context: &PdRequestContext<'_>,
     bind_decode: bool,
 ) -> Option<ObservedPdSelection> {
+    try_select_pair(
+        loads,
+        prefill_workers,
+        decode_workers,
+        prefill_policy,
+        decode_policy,
+        context,
+        bind_decode,
+    )
+    .ok()
+}
+
+/// Admission decision over the supplied load snapshot. Legacy policies
+/// retain their own selection semantics and text/header inputs.
+pub(crate) fn try_select_pair(
+    loads: &impl PdReadLoad,
+    prefill_workers: &[Arc<dyn Worker>],
+    decode_workers: &[Arc<dyn Worker>],
+    prefill_policy: &dyn LoadBalancingPolicy,
+    decode_policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    bind_decode: bool,
+) -> Result<ObservedPdSelection, NoPair> {
     let eligibility = Eligibility::new(loads, context);
     let (prefill_endpoints, mut prefill_indices) =
         eligibility.pool(Stage::Prefill, prefill_workers);
     let (decode_endpoints, mut decode_indices) = eligibility.pool(Stage::Decode, decode_workers);
-    if let Some(pairs) = context.worker_pairs {
-        prefill_indices.retain(|&p| {
-            decode_indices.iter().any(|&d| {
+    let compatible = |p: usize, decode: &[usize]| {
+        context.worker_pairs.is_none_or(|pairs| {
+            decode.iter().any(|&d| {
                 pairs.contains(&(prefill_endpoints[p].clone(), decode_endpoints[d].clone()))
             })
-        });
-    }
+        })
+    };
+    prefill_indices.retain(|&p| compatible(p, &decode_indices));
     if prefill_indices.is_empty() || decode_indices.is_empty() {
-        return None;
+        return Err(NoPair::Unavailable);
+    }
+    // Filter both sides before scoring. A full D may rule out its only P.
+    // Do not advance a policy cursor while a request is waiting.
+    if !context.probe {
+        let before = decode_indices.len();
+        decode_indices.retain(|&d| {
+            has_room(
+                loads,
+                Stage::Decode,
+                decode_workers[d].as_ref(),
+                &decode_endpoints[d],
+            )
+        });
+        prefill_indices.retain(|&p| {
+            (context.prefill_bypass
+                || has_room(
+                    loads,
+                    Stage::Prefill,
+                    prefill_workers[p].as_ref(),
+                    &prefill_endpoints[p],
+                ))
+                && (before == decode_indices.len() || compatible(p, &decode_indices))
+        });
+        if prefill_indices.is_empty() || decode_indices.is_empty() {
+            return Err(NoPair::AtCapacity);
+        }
     }
     let (prefill, prefill_receipt) = select_stage(
         loads,
@@ -126,7 +194,8 @@ pub(crate) fn select_pair(
         &prefill_indices,
         prefill_policy,
         context,
-    )?;
+    )
+    .ok_or(NoPair::Unavailable)?;
     // Prefill scoring runs after the pair filter and can race a Decode
     // breaker opening. Keep the same pool order, including for provisional D.
     decode_indices.retain(|&index| decode_workers[index].is_available());
@@ -135,7 +204,7 @@ pub(crate) fn select_pair(
             .retain(|&d| pairs.contains(&(prefill.endpoint.clone(), decode_endpoints[d].clone())));
     }
     if decode_indices.is_empty() {
-        return None;
+        return Err(NoPair::Unavailable);
     }
     let (decode, decode_receipt) = if bind_decode {
         select_stage(
@@ -146,19 +215,21 @@ pub(crate) fn select_pair(
             &decode_indices,
             decode_policy,
             context,
-        )?
+        )
+        .ok_or(NoPair::Unavailable)?
     } else {
         // The deferred pickup is provisional: it only seeds the request identity
         // and the Prefill KV parameters. Scoring it through the policy would
         // consume the decode tie cursor, so the commitment - which advances the
         // cursor itself - would start one tick late and break the tie rotation.
         (
-            provisional_decode(loads, &decode_endpoints, &decode_indices)?,
+            provisional_decode(loads, &decode_endpoints, &decode_indices)
+                .ok_or(NoPair::Unavailable)?,
             None,
         )
     };
 
-    Some(ObservedPdSelection {
+    Ok(ObservedPdSelection {
         prefill,
         decode,
         prefill_trace: prefill_receipt.map(KvDecisionTrace::new),
@@ -202,7 +273,16 @@ pub(crate) fn select_decode(
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> Option<ObservedStageDecision> {
-    let (endpoints, indices) = Eligibility::new(loads, context).pool(Stage::Decode, decode_workers);
+    let (endpoints, mut indices) =
+        Eligibility::new(loads, context).pool(Stage::Decode, decode_workers);
+    indices.retain(|&i| {
+        has_room(
+            loads,
+            Stage::Decode,
+            decode_workers[i].as_ref(),
+            &endpoints[i],
+        )
+    });
     if indices.is_empty() {
         return None;
     }

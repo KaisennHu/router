@@ -130,6 +130,7 @@ class RouterArgs:
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
     kv_aware_completion_history: bool = False
+    disable_grpc_pd_admission: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -235,6 +236,11 @@ class RouterArgs:
                 "least_load",
             ],
             help="Decode policy for the PD router, including IGW mode. Defaults to --policy",
+        )
+        parser.add_argument(
+            f"--{prefix}disable-grpc-pd-admission",
+            action="store_true",
+            help="Disable local admission against gRPC Prefill and Decode running windows.",
         )
 
         parser.add_argument(

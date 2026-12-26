@@ -2,7 +2,9 @@
 //! per-Program queues and TTLs. Routers operate on request handles, exact
 //! dispatches and read-only snapshots. Transport and execution permits live
 //! outside this module.
+//! Native P/D admission shares the FIFO storage without creating Programs.
 
+pub(crate) mod capacity;
 mod diagnostics;
 mod lineage;
 mod request_pool;

@@ -72,6 +72,8 @@ pub struct PdRequestContext<'a> {
     /// True when this admission is a health probe: it takes a pair but starts
     /// no sequence, so it must not reserve Decode occupancy.
     pub probe: bool,
+    /// Opt-in bypass can serve a request on D alone even when every P is busy.
+    pub(crate) prefill_bypass: bool,
 }
 
 impl<'a> StagePricing<'a> {
@@ -143,6 +145,8 @@ pub struct PdSelection {
 /// compare requests instead of adding tokens to request counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StageLoad {
+    /// Provisional Decode slots count for admission, not for policy scoring.
+    pub reserved: usize,
     pub requests: usize,
     pub tokens: Option<u64>,
 }

@@ -1,3 +1,4 @@
+use crate::admission::capacity::Capacity;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::KvRouteAttempt;
@@ -58,6 +59,8 @@ pub struct PdLoadSample {
     pub prefill_requests: usize,
     pub active_prefill_tokens: u64,
     pub unknown_prefill_requests: usize,
+    /// Capacity only. A deferred pick must not change the policy load or tie cursor.
+    pub reserved_decode_requests: usize,
     pub pending_decode_requests: usize,
     pub active_decode_requests: usize,
     /// Logical context tokens of Decode requests admitted but not yet
@@ -178,6 +181,7 @@ impl PdLoadSample {
         self.prefill_requests == 0
             && self.active_prefill_tokens == 0
             && self.unknown_prefill_requests == 0
+            && self.reserved_decode_requests == 0
             && self.pending_decode_requests == 0
             && self.active_decode_requests == 0
     }
@@ -197,6 +201,7 @@ impl PdReadLoad for Loads {
             .unwrap_or_default();
         StageLoad {
             requests: sample.occupancy(stage),
+            reserved: sample.reserved_decode_requests,
             tokens: match stage {
                 Stage::Prefill => {
                     (sample.unknown_prefill_requests == 0).then_some(sample.active_prefill_tokens)
@@ -217,9 +222,23 @@ fn prompt_tokens(prefill: &StageDecision) -> Option<u64> {
 #[derive(Debug, Default)]
 pub struct PdLoadManager {
     loads: Arc<Mutex<Loads>>,
+    pub(super) capacity: Option<Capacity>,
+}
+
+pub(super) enum DecodeBooking {
+    None,
+    Provisional,
+    Pending,
 }
 
 impl PdLoadManager {
+    pub(super) fn new(grpc_admission: Option<&crate::config::RouterConfig>) -> Self {
+        Self {
+            capacity: grpc_admission.map(Capacity::new),
+            ..Self::default()
+        }
+    }
+
     /// Prefill request counts for these workers, copied under the admission lock.
     ///
     /// Program prefill calls this before policy selection. Discovery rebuilds
@@ -258,18 +277,18 @@ impl PdLoadManager {
     ) -> Option<(ObservedPdSelection, PdAttempt)> {
         self.admit_with(
             |loads| select(loads).map(|selection| (selection, None)),
-            true,
+            DecodeBooking::Pending,
         )
     }
 
     /// Admission with Decode occupancy charged now or left to the deferred
-    /// commit. A probe reserves nothing (`reserve_decode = false`): it takes a
+    /// commit. A probe reserves nothing: it takes a
     /// pair but starts no sequence, so booking Decode for it would flip the
     /// whole pool to request counts for the length of every probe.
     pub(super) fn admit_with(
         &self,
         select: impl FnOnce(&Loads) -> Option<(ObservedPdSelection, Option<KvRoutePrediction>)>,
-        reserve_decode: bool,
+        booking: DecodeBooking,
     ) -> Option<(ObservedPdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
         let (selection, prediction) = select(&loads)?;
@@ -283,28 +302,37 @@ impl PdLoadManager {
         let prefill_tokens = p.charge_prefill(prefill.new_prefill_tokens);
         p.publish(Stage::Prefill, &prefill.endpoint);
         let now = std::time::Instant::now();
-        let (decode_endpoint, affinity, decode_state, pending_since) = if reserve_decode {
-            let d = loads
+        let provisional = matches!(booking, DecodeBooking::Provisional).then(|| {
+            loads
                 .entry((Stage::Decode, decode.endpoint.clone()))
-                .or_default();
-            d.pending_decode_requests += 1;
-            match prompt {
-                Some(tokens) => d.pending_decode_tokens += tokens,
-                None => d.unknown_decode_requests += 1,
-            }
-            d.publish(Stage::Decode, &decode.endpoint);
-            (
-                Some(decode.endpoint.clone()),
-                decode.affinity.clone(),
-                DecodeState::Pending,
-                Some(now),
-            )
-        } else {
-            (None, None, DecodeState::Unbound, None)
-        };
+                .or_default()
+                .reserved_decode_requests += 1;
+            decode.endpoint.clone()
+        });
+        let (decode_endpoint, affinity, decode_state, pending_since) =
+            if matches!(booking, DecodeBooking::Pending) {
+                let d = loads
+                    .entry((Stage::Decode, decode.endpoint.clone()))
+                    .or_default();
+                d.pending_decode_requests += 1;
+                match prompt {
+                    Some(tokens) => d.pending_decode_tokens += tokens,
+                    None => d.unknown_decode_requests += 1,
+                }
+                d.publish(Stage::Decode, &decode.endpoint);
+                (
+                    Some(decode.endpoint.clone()),
+                    decode.affinity.clone(),
+                    DecodeState::Pending,
+                    Some(now),
+                )
+            } else {
+                (None, None, DecodeState::Unbound, None)
+            };
         let attempt = PdAttempt(Arc::new(AttemptInner {
             admitted_at: now,
             loads: self.loads.clone(),
+            capacity: self.capacity.clone(),
             prefill: selection.prefill.endpoint.clone(),
             prefill_trace: selection.prefill_trace.clone(),
             observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
@@ -316,6 +344,7 @@ impl PdLoadManager {
                 decode_worker: None,
                 prefill: true,
                 prefill_tokens,
+                provisional,
                 decode: decode_state,
                 decode_endpoint,
                 affinity,
@@ -334,7 +363,7 @@ impl PdLoadManager {
     ) -> Option<(ObservedPdSelection, PdAttempt)> {
         self.admit_with(
             |loads| select(loads).map(|selection| (selection, None)),
-            false,
+            DecodeBooking::None,
         )
     }
 
@@ -356,7 +385,24 @@ impl PdLoadManager {
             return None;
         }
         let mut loads = self.loads.lock();
-        let (decision, receipt) = select(&loads)?;
+        // The policy may move D at handoff. Return our own place while
+        // scoring under the same lock. A declined bypass must retain it.
+        if let Some(endpoint) = &state.provisional {
+            release_provisional(&mut loads, endpoint);
+        }
+        let Some((decision, receipt)) = select(&loads) else {
+            if let Some(endpoint) = &state.provisional {
+                loads
+                    .entry((Stage::Decode, endpoint.clone()))
+                    .or_default()
+                    .reserved_decode_requests += 1;
+            }
+            return None;
+        };
+        let moved = state
+            .provisional
+            .take()
+            .is_some_and(|old| old != decision.endpoint);
         let d = loads
             .entry((Stage::Decode, decision.endpoint.clone()))
             .or_default();
@@ -374,6 +420,10 @@ impl PdLoadManager {
         state.affinity = decision.affinity.clone();
         state.pending_since = Some(std::time::Instant::now());
         state.decode = DecodeState::Pending;
+        drop(loads);
+        if moved {
+            inner.wake();
+        }
         metrics::histogram!("vllm_router_pd_decode_selection_gap_seconds")
             .record(inner.admitted_at.elapsed().as_secs_f64());
         Some(decision)
@@ -423,6 +473,7 @@ impl PdLoadManager {
         let attempt = PdAttempt(Arc::new(AttemptInner {
             admitted_at: std::time::Instant::now(),
             loads: self.loads.clone(),
+            capacity: self.capacity.clone(),
             prefill,
             prefill_trace,
             observation: None,
@@ -437,6 +488,7 @@ impl PdLoadManager {
                 decode_worker: None,
                 prefill: !local_append,
                 prefill_tokens: None,
+                provisional: None,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
                 affinity: None,
@@ -470,6 +522,7 @@ struct AttemptState {
     prefill: bool,
     /// Current charge, initially the admission estimate and then the latest report.
     prefill_tokens: Option<u64>,
+    provisional: Option<PdEndpoint>,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
     decode_endpoint: Option<PdEndpoint>,
@@ -479,7 +532,17 @@ struct AttemptState {
     pending_since: Option<std::time::Instant>,
 }
 
+fn release_provisional(loads: &mut Loads, endpoint: &PdEndpoint) {
+    let key = (Stage::Decode, endpoint.clone());
+    let sample = loads.get_mut(&key).expect("reserved decode");
+    sample.reserved_decode_requests -= 1;
+    if sample.idle() {
+        loads.remove(&key);
+    }
+}
+
 struct AttemptInner {
+    capacity: Option<Capacity>,
     observation: Option<Arc<KvRouteAttempt>>,
     admitted_at: std::time::Instant,
     loads: Arc<Mutex<Loads>>,
@@ -513,6 +576,12 @@ impl AttemptInner {
 }
 
 impl AttemptInner {
+    fn wake(&self) {
+        if let Some(capacity) = &self.capacity {
+            capacity.wake();
+        }
+    }
+
     fn finish_prefill(&self) {
         let mut state = self.state.lock();
         if !state.prefill {
@@ -531,6 +600,8 @@ impl AttemptInner {
             worker.decrement_load();
         }
         state.prefill = false;
+        drop(loads);
+        self.wake();
     }
 
     fn begin_decode(&self) {
@@ -565,6 +636,10 @@ impl AttemptInner {
             // Nothing was charged, and closing the state here is what makes a
             // later commit fail instead of leaking a charge.
             DecodeState::Unbound => {
+                if let Some(endpoint) = state.provisional.take() {
+                    release_provisional(&mut self.loads.lock(), &endpoint);
+                    self.wake();
+                }
                 state.decode = DecodeState::Finished;
                 return;
             }
@@ -605,6 +680,8 @@ impl AttemptInner {
         }
         state.pending_since = None;
         state.decode = DecodeState::Finished;
+        drop(loads);
+        self.wake();
     }
 }
 

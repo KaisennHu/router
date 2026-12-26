@@ -1,55 +1,146 @@
-//! Retained request storage and per-Program FIFO wakeups.
-//!
-//! RequestPool owns request blocking data only. It does not select targets,
-//! estimate capacity, run retries, or decide Program state transitions.
+//! Keyed, cancellation-safe FIFO storage shared by native and Program admission.
+//! Callers own the locks, eligibility checks, deadlines and resource budgets.
 
 use super::{ContextTokens, ProgramRef, ProgramRequestHints};
 use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Notify;
 
-/// Stable handle for one retained request attempt.
+/// The notifier is also a unique identity, including after dequeue and re-enqueue.
 #[derive(Debug, Clone)]
-pub struct ProgramRequestHandle {
-    program: ProgramRef,
-    request_id: u64,
+pub struct RequestHandle<K> {
+    pub(super) key: K,
     notifier: Arc<Notify>,
 }
 
-impl ProgramRequestHandle {
-    /// Exact Program generation that owns this request.
-    pub fn program(&self) -> &ProgramRef {
-        &self.program
-    }
-
+impl<K> RequestHandle<K> {
     /// Wait until the scheduler changes the front request's eligibility.
     pub async fn notified(&self) {
         self.notifier.notified().await;
     }
 }
 
-/// Request data retained while admission is blocked.
+pub type ProgramRequestHandle = RequestHandle<ProgramRef>;
+
+impl ProgramRequestHandle {
+    /// Exact Program generation that owns this request.
+    pub fn program(&self) -> &ProgramRef {
+        &self.key
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PendingProgramRequest {
-    pub(crate) id: u64,
     pub(crate) arrived_at: Instant,
     pub(crate) context: ContextTokens,
     pub(crate) routing_text: Option<String>,
     pub(crate) hints: ProgramRequestHints,
+}
+
+#[derive(Debug)]
+struct Entry<T> {
+    value: T,
     notifier: Arc<Notify>,
 }
 
-/// Program-scoped FIFO request storage.
-#[derive(Debug, Default)]
-pub(crate) struct RequestPool {
-    requests: HashMap<ProgramRef, VecDeque<PendingProgramRequest>>,
-    next_request_id: u64,
+/// Callers keep one queue per Program generation or native placement key.
+#[derive(Debug)]
+pub(crate) struct RequestPool<K = ProgramRef, T = PendingProgramRequest> {
+    requests: HashMap<K, VecDeque<Entry<T>>>,
     retained_request_count: usize,
 }
 
+impl<K, T> Default for RequestPool<K, T> {
+    fn default() -> Self {
+        Self {
+            requests: HashMap::new(),
+            retained_request_count: 0,
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash, T> RequestPool<K, T> {
+    pub(super) fn push(&mut self, key: K, value: T) -> RequestHandle<K> {
+        let notifier = Arc::new(Notify::new());
+        self.requests
+            .entry(key.clone())
+            .or_default()
+            .push_back(Entry {
+                value,
+                notifier: notifier.clone(),
+            });
+        self.retained_request_count += 1;
+        RequestHandle { key, notifier }
+    }
+
+    pub(crate) fn front(&self, handle: &RequestHandle<K>) -> Option<&T> {
+        self.requests
+            .get(&handle.key)?
+            .front()
+            .filter(|entry| Arc::ptr_eq(&entry.notifier, &handle.notifier))
+            .map(|entry| &entry.value)
+    }
+
+    pub(crate) fn take_front(&mut self, handle: &RequestHandle<K>) -> Option<T> {
+        let queue = self.requests.get_mut(&handle.key)?;
+        if !Arc::ptr_eq(&queue.front()?.notifier, &handle.notifier) {
+            return None;
+        }
+        let entry = queue.pop_front()?;
+        self.retained_request_count -= 1;
+        if queue.is_empty() {
+            self.requests.remove(&handle.key);
+        }
+        Some(entry.value)
+    }
+
+    /// Returns whether cancellation removed the head of the queue.
+    pub(crate) fn cancel(&mut self, handle: &RequestHandle<K>) -> Option<bool> {
+        let queue = self.requests.get_mut(&handle.key)?;
+        let position = queue
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.notifier, &handle.notifier))?;
+        queue.remove(position);
+        self.retained_request_count -= 1;
+        if queue.is_empty() {
+            self.requests.remove(&handle.key);
+        }
+        Some(position == 0)
+    }
+
+    pub(crate) fn notify_front(&self, key: &K) {
+        if let Some(entry) = self.requests.get(key).and_then(VecDeque::front) {
+            entry.notifier.notify_one();
+        }
+    }
+
+    pub(super) fn notify_heads(&self) {
+        for queue in self.requests.values() {
+            if let Some(entry) = queue.front() {
+                entry.notifier.notify_one();
+            }
+        }
+    }
+
+    pub(super) fn contains<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.requests.contains_key(key)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.retained_request_count
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.retained_request_count == 0
+    }
+}
+
 impl RequestPool {
-    /// Insert a request at the tail of its exact Program generation.
     pub(crate) fn retain(
         &mut self,
         program: ProgramRef,
@@ -58,89 +149,15 @@ impl RequestPool {
         routing_text: Option<&str>,
         hints: ProgramRequestHints,
     ) -> ProgramRequestHandle {
-        self.next_request_id = self.next_request_id.wrapping_add(1);
-        let request_id = self.next_request_id;
-        let notifier = Arc::new(Notify::new());
-        self.requests
-            .entry(program.clone())
-            .or_default()
-            .push_back(PendingProgramRequest {
-                id: request_id,
+        self.push(
+            program,
+            PendingProgramRequest {
                 arrived_at,
                 context,
                 routing_text: routing_text.map(str::to_string),
                 hints,
-                notifier: Arc::clone(&notifier),
-            });
-        self.retained_request_count = self.retained_request_count.saturating_add(1);
-        ProgramRequestHandle {
-            program,
-            request_id,
-            notifier,
-        }
-    }
-
-    /// Return the front request only when `handle` still names that request.
-    pub(crate) fn front(&self, handle: &ProgramRequestHandle) -> Option<&PendingProgramRequest> {
-        self.requests
-            .get(handle.program())
-            .and_then(VecDeque::front)
-            .filter(|request| request.id == handle.request_id)
-    }
-
-    /// Remove and return the front request named by `handle`.
-    pub(crate) fn take_front(
-        &mut self,
-        handle: &ProgramRequestHandle,
-    ) -> Option<PendingProgramRequest> {
-        let queue = self.requests.get_mut(handle.program())?;
-        if queue
-            .front()
-            .is_none_or(|front| front.id != handle.request_id)
-        {
-            return None;
-        }
-        let request = queue.pop_front();
-        self.retained_request_count = self.retained_request_count.saturating_sub(1);
-        if queue.is_empty() {
-            self.requests.remove(handle.program());
-        }
-        request
-    }
-
-    /// Cancel one request regardless of its position in the Program FIFO.
-    ///
-    /// Returns whether the removed request was the front request so the caller
-    /// can update its Program admission queue and wake the replacement.
-    pub(crate) fn cancel(&mut self, handle: &ProgramRequestHandle) -> Option<bool> {
-        let queue = self.requests.get_mut(handle.program())?;
-        let position = queue
-            .iter()
-            .position(|request| request.id == handle.request_id)?;
-        let was_front = position == 0;
-        queue.remove(position);
-        self.retained_request_count = self.retained_request_count.saturating_sub(1);
-        if queue.is_empty() {
-            self.requests.remove(handle.program());
-        }
-        Some(was_front)
-    }
-
-    /// Wake the front retained request for one Program generation.
-    pub(crate) fn notify_front(&self, program: &ProgramRef) {
-        if let Some(request) = self.requests.get(program).and_then(VecDeque::front) {
-            request.notifier.notify_one();
-        }
-    }
-
-    /// Number of retained requests across all Programs.
-    pub(crate) fn len(&self) -> usize {
-        self.retained_request_count
-    }
-
-    /// Whether no request is currently retained.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.retained_request_count == 0
+            },
+        )
     }
 
     /// Number of retained requests for an exact Program generation.
@@ -152,7 +169,7 @@ impl RequestPool {
         self.requests
             .get(program)?
             .front()
-            .map(|request| request.arrived_at)
+            .map(|entry| entry.value.arrived_at)
     }
 
     /// Request-scoped scheduling hints for the Program's front request.
@@ -160,7 +177,7 @@ impl RequestPool {
         self.requests
             .get(program)
             .and_then(VecDeque::front)
-            .map(|request| &request.hints)
+            .map(|entry| &entry.value.hints)
     }
 
     /// Prompt estimate belonging to the Program's front (oldest) retained turn.
@@ -168,7 +185,7 @@ impl RequestPool {
         self.requests
             .get(program)
             .and_then(VecDeque::front)
-            .map(|request| request.context.tokens())
+            .map(|entry| entry.value.context.tokens())
     }
 
     /// Replace retained facts atomically; report the largest changed demand per Program.
@@ -179,7 +196,7 @@ impl RequestPool {
         let mut changes = Vec::new();
         for (program, requests) in &mut self.requests {
             let mut changed_context: Option<ContextTokens> = None;
-            for request in requests {
+            for Entry { value: request, .. } in requests {
                 let context = update(program, request.context);
                 if context != request.context {
                     request.context = context;
