@@ -263,8 +263,9 @@ Create `layout.json` with one entry per worker URL and pass
 
 ### Layout template
 
-Use the exact URL from the Router command. Add one `ranks` entry per DP rank,
-using `0` for a single rank. Copy the `kv cache group sizes` from the
+Use the worker URL as the key. For P/D, omit the `@rank` suffix.
+Add one `ranks` entry per DP rank, using `0` for a single rank.
+Copy the `kv cache group sizes` from the
 worker's startup log into `groups[].block_size` in the same order.
 
 This HTTP example uses Qwen3.5-4B with four 576-token groups and no speculation.
