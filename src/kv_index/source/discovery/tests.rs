@@ -3696,6 +3696,22 @@ async fn declared_layout_maps_only_a_verified_external_publisher_to_local_zero()
     assert_eq!(provider.index_rank(0), Some(3));
     assert_eq!(provider.index_rank(3), None);
 
+    // The fast source probe must revoke both credit and bypass before the
+    // next descriptor refresh if another publisher appears at this URL.
+    let life = supervisor.lifecycle_for_worker(&worker.url);
+    assert!(supervisor.local_prefill_revision(&worker.url, 0).is_some());
+    assert_eq!(
+        life.observe_layout(&StaticHybridMatch::ExtraPublishers {
+            layout_verified: true,
+        }),
+        SourceAction::Stop
+    );
+    assert!(supervisor.local_prefill_revision(&worker.url, 0).is_none());
+
+    supervisor.refresh_discovered_workers().await;
+    let provider = supervisor.match_provider_for_worker(&worker.url).unwrap();
+    assert_eq!(provider.index_rank(0), Some(3));
+
     // Ownership can change without a change to the published event source.
     *worker.metrics.lock() = "vllm:cache_config_info{engine=\"2\"} 1\n".into();
     supervisor
@@ -3706,6 +3722,21 @@ async fn declared_layout_maps_only_a_verified_external_publisher_to_local_zero()
     supervisor.refresh_discovered_workers().await;
     let provider = supervisor.match_provider_for_worker(&worker.url).unwrap();
     assert_eq!(provider.index_rank(0), Some(0));
+}
+
+#[tokio::test]
+async fn declared_layout_retries_unavailable_publishers_at_startup() {
+    let worker = HashAdmissionWorker::start(1, METRICS_ONLY).await;
+    let sources = worker.sources.lock().take();
+    let config = layout_only_sources("kv/admission/0", 16, "mock-model");
+    let supervisor = worker
+        .supervisor
+        .with_static_sources(HashMap::from([(worker.url.clone(), config)]));
+    let info = supervisor.on_worker_added(&worker.url).await.unwrap();
+    assert!(info.cache_key.is_none());
+    *worker.sources.lock() = sources;
+    supervisor.refresh_discovered_workers().await;
+    assert!(supervisor.match_provider_for_worker(&worker.url).is_some());
 }
 
 #[tokio::test]

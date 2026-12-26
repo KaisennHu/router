@@ -94,7 +94,8 @@ impl KvIndexSupervisor {
                         // fail revalidation transiently during replacement.
                         if !state.retry_sources
                             && state.info.is_none()
-                            && (full_attention_http || state.descriptor.is_some())
+                            && (state.descriptor.is_some()
+                                || (!grpc && configured.as_ref().is_none_or(super::layout_only)))
                         {
                             state.retry_sources = true;
                             state.checked = None;

@@ -292,7 +292,7 @@ For other models and speculative decoding, see [layout examples](kv_layout_examp
 ```
 
 - For a single full-attention group, add `"declared_groups": 1` to the rank.
-- For gRPC, use a `grpc://` URL and set `hash_block_size` in tokens on each rank. Static event sources also need this field. HTTP discovery can read it from worker metrics.
+- Set `hash_block_size` in tokens on each rank. For example, use `"hash_block_size": 16` for `--prefix-match-unit 16`. You can omit it on HTTP only if automatic discovery reads a numeric `hash_block_size` from worker metrics. For gRPC, use a `grpc://` URL.
 - Set `partial_hash_hits: true` when the worker can reuse prefixes at boundaries inside a cache block.
 - If the worker sets `PYTHONHASHSEED`, copy its value into `hash_seed` as a string.
 - For NIXL or Mooncake P/D, set `prefill_backoff` on each Prefill rank to match the worker. Use `{"min_tokens": 1, "checkpoint_alignment_tokens": 576}` only for a one-token backoff aligned to 576-token checkpoints. Omit the alignment when disabled.
